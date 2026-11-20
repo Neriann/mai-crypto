@@ -2,9 +2,9 @@ package des
 
 import (
 	"crypto/internal/bitperm"
+	"crypto/internal/cipher"
 	"crypto/internal/feistel"
 	"crypto/internal/prerequisites"
-	"crypto/internal/cipher"
 	"fmt"
 )
 
@@ -21,14 +21,25 @@ type Cipher struct {
 }
 
 func NewCipher(exp cipher.KeyExpander, f cipher.RoundTransformer) *Cipher {
-    return &Cipher{net: feistel.NewNetwork(BlockSize, exp, f)}
+	return &Cipher{net: feistel.NewNetwork(BlockSize, exp, f)}
+}
+
+// New returns a DES cipher with the standard key schedule and round function.
+func New() *Cipher {
+	return NewCipher(KeyExpander{}, desRoundTransformer{})
+}
+
+// NewRoundTransformer returns the standard DES round function as a separate
+// implementation of cipher.RoundTransformer.
+func NewRoundTransformer() cipher.RoundTransformer {
+	return desRoundTransformer{}
 }
 
 func (c *Cipher) transform(block []byte, isDecrypt bool) ([]byte, error) {
 	if len(block) != BlockSize {
 		return nil, fmt.Errorf("des: expected %d-byte block, got %d", BlockSize, len(block))
 	}
-	
+
 	ip, err := bitperm.Permute(block, prerequisites.IP[:], bitperm.MSBFirst, bitperm.OneBased)
 
 	if err != nil {
@@ -56,7 +67,7 @@ func (c *Cipher) Decrypt(block []byte) ([]byte, error) {
 
 func (c *Cipher) SetKey(key []byte) error {
 	if len(key) != KeySize {
-        return fmt.Errorf("des: key must be %d bytes, got %d", KeySize, len(key))
-    }
-    return c.net.SetKey(key)
+		return fmt.Errorf("des: key must be %d bytes, got %d", KeySize, len(key))
+	}
+	return c.net.SetKey(key)
 }

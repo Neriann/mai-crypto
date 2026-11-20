@@ -17,15 +17,15 @@ func NewNetwork(blockSize int, exp cipher.KeyExpander, f cipher.RoundTransformer
 }
 
 func (n *Network) SetKey(key []byte) error {
-    keys, err := n.exp.ExpandKey(key)
-    if err != nil {
-        return err
-    }
-    if len(keys) == 0 {
-        return fmt.Errorf("feistel: no round keys")
-    }
-    n.keys = keys
-    return nil
+	keys, err := n.exp.ExpandKey(key)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("feistel: no round keys")
+	}
+	n.keys = keys
+	return nil
 }
 
 func (net *Network) Process(block []byte, isDecrypt bool) ([]byte, error) {
