@@ -284,6 +284,97 @@ func TestAsync(t *testing.T) {
 	}
 }
 
+func TestAsyncParallel(t *testing.T) {
+	ctx, err := NewCipherContext(
+		testKey(des.KeySize),
+		des.New(),
+		modes.CTR,
+		padding.Zeros,
+		make([]byte, des.BlockSize),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	src := testData(5000)
+	ch := ctx.EncryptParallelAsync(src, 4)
+	res, ok := <-ch
+	if !ok {
+		t.Fatal("EncryptParallelAsync closed without a result")
+	}
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	if _, ok := <-ch; ok {
+		t.Fatal("EncryptParallelAsync sent more than one result")
+	}
+
+	ch = ctx.DecryptParallelAsync(res.Data, 4)
+	res, ok = <-ch
+	if !ok {
+		t.Fatal("DecryptParallelAsync closed without a result")
+	}
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	if !bytes.Equal(res.Data, src) {
+		t.Fatal("asynchronous parallel round-trip mismatch")
+	}
+}
+
+func TestFileParallel(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "plain.bin")
+	encPath := filepath.Join(dir, "cipher.bin")
+	decPath := filepath.Join(dir, "plain.out")
+	asyncEnc := filepath.Join(dir, "cipher.async")
+	asyncDec := filepath.Join(dir, "plain.async")
+
+	src := testData(8192)
+	if err := os.WriteFile(srcPath, src, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, err := NewCipherContext(
+		testKey(des.KeySize),
+		des.New(),
+		modes.CTR,
+		padding.Zeros,
+		make([]byte, des.BlockSize),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ctx.EncryptFileParallel(srcPath, encPath, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.DecryptFileParallel(encPath, decPath, 4); err != nil {
+		t.Fatal(err)
+	}
+	back, err := os.ReadFile(decPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(back, src) {
+		t.Fatal("parallel file round-trip mismatch")
+	}
+
+	if err := <-ctx.EncryptFileParallelAsync(srcPath, asyncEnc, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ctx.DecryptFileParallelAsync(asyncEnc, asyncDec, 4); err != nil {
+		t.Fatal(err)
+	}
+	back, err = os.ReadFile(asyncDec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(back, src) {
+		t.Fatal("asynchronous parallel file round-trip mismatch")
+	}
+}
+
 func TestParallelContext(t *testing.T) {
 	cases := []struct {
 		name string
@@ -292,7 +383,10 @@ func TestParallelContext(t *testing.T) {
 		n    int
 	}{
 		{"ecb", modes.ECB, padding.PKCS7, 8*100 + 3},
+		{"cbc", modes.CBC, padding.PKCS7, 8*100 + 3},
+		{"cfb", modes.CFB, padding.Zeros, 8*100 + 3},
 		{"ctr", modes.CTR, padding.Zeros, 8*100 + 3},
+		{"rd", modes.RandomDelta, padding.Zeros, 8*100 + 3},
 	}
 
 	for _, tt := range cases {
@@ -303,6 +397,7 @@ func TestParallelContext(t *testing.T) {
 				tt.mode,
 				tt.pad,
 				modeIV(tt.mode, des.BlockSize),
+				modeExtra(tt.mode, des.BlockSize)...,
 			)
 			if err != nil {
 				t.Fatal(err)

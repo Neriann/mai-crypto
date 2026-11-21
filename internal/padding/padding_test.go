@@ -219,4 +219,3 @@ func TestZerosStripsTrailingZeros(t *testing.T) {
 		t.Fatalf("Unpad = %X, want 01 02", back)
 	}
 }
-

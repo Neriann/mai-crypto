@@ -3,11 +3,16 @@ package modes
 import (
 	"crypto/internal/cipher"
 	"fmt"
+	"runtime"
+	"sync"
 )
 
 type cbc struct{}
 
-var _ Mode = cbc{}
+var (
+	_ Mode         = cbc{}
+	_ ParallelMode = cbc{}
+)
 
 func (cbc) check(bc cipher.BlockCipher, iv, dst, src []byte) (int, error) {
 	bs, err := check(bc, iv, dst, src)
@@ -71,6 +76,98 @@ func (md cbc) Decrypt(bc cipher.BlockCipher, iv []byte, dst, src []byte) error {
 		}
 		copy(dst[i:i+bs], pt)
 		copy(prev, cur)
+	}
+	return nil
+}
+
+// EncryptParallel falls back to the sequential implementation: CBC encryption
+// is inherently serial because each ciphertext block depends on the previous
+// one.
+func (md cbc) EncryptParallel(bc cipher.BlockCipher, iv []byte, dst, src []byte, workers int) error {
+	return md.Encrypt(bc, iv, dst, src)
+}
+
+// DecryptParallel decrypts independent CBC blocks concurrently. P_i depends
+// only on C_i and C_{i-1}, so every block can be processed on its own.
+func (md cbc) DecryptParallel(bc cipher.BlockCipher, iv []byte, dst, src []byte, workers int) error {
+	bs, err := md.check(bc, iv, dst, src)
+	if err != nil {
+		return err
+	}
+
+	blocks := len(src) / bs
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers > blocks {
+		workers = blocks
+	}
+	if workers <= 1 {
+		return md.Decrypt(bc, iv, dst, src)
+	}
+
+	// In-place decryption needs the original ciphertext of the previous
+	// block, so keep a private copy when dst and src share their storage.
+	in := src
+	if len(src) > 0 && &dst[0] == &src[0] {
+		in = append([]byte(nil), src...)
+	}
+
+	chunk := (blocks + workers - 1) / workers
+	errs := make(chan error, workers)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		end := start + chunk
+		if end > blocks {
+			end = blocks
+		}
+		if start >= end {
+			break
+		}
+
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+
+			cur := make([]byte, bs)
+			out := make([]byte, bs)
+
+			for b := start; b < end; b++ {
+				i := b * bs
+				copy(cur, in[i:i+bs])
+
+				pt, err := bc.Decrypt(cur)
+				if err != nil {
+					errs <- fmt.Errorf("modes/cbc: block %d: %w", b, err)
+					return
+				}
+				if len(pt) != bs {
+					errs <- fmt.Errorf("modes/cbc: cipher returned %d bytes, want %d", len(pt), bs)
+					return
+				}
+
+				var prev []byte
+				if b == 0 {
+					prev = iv
+				} else {
+					prev = in[i-bs : i]
+				}
+				for j := 0; j < bs; j++ {
+					out[j] = pt[j] ^ prev[j]
+				}
+				copy(dst[i:i+bs], out)
+			}
+		}(start, end)
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -4,10 +4,20 @@ import (
 	"bytes"
 	"crypto/internal/des"
 	"encoding/binary"
+	"encoding/hex"
 	"strconv"
 	"sync"
 	"testing"
 )
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 func xorBlocks(a, b []byte) []byte {
 	out := make([]byte, len(a))
@@ -127,6 +137,87 @@ func makeKey(n int) []byte {
 		key[i] = byte(i)
 	}
 	return key
+}
+
+// TestIndependentVectors checks DEAL against vectors generated with an
+// independent implementation: PyCryptodome's DES for the round function and
+// key schedule, plus a direct implementation of the DEAL construction from
+// Knudsen's report. This guards against self-consistent bugs in the Go code.
+func TestIndependentVectors(t *testing.T) {
+	vectors := []struct {
+		name string
+		key  string
+		pt   string
+		ct   string
+	}{
+		{
+			name: "DEAL-128/A",
+			key:  "000102030405060708090A0B0C0D0E0F",
+			pt:   "000102030405060708090A0B0C0D0E0F",
+			ct:   "47070F29F814C92B1AD7556FE98262FB",
+		},
+		{
+			name: "DEAL-128/B",
+			key:  "000102030405060708090A0B0C0D0E0F",
+			pt:   "00000000000000000000000000000000",
+			ct:   "34AF8D506CD6EE664C76A0E8AE9F6273",
+		},
+		{
+			name: "DEAL-128/C",
+			key:  "133457799BBCDFF11255F9E7911355BD",
+			pt:   "0123456789ABCDEF0123456789ABCDEF",
+			ct:   "6AF50035AFAF22176B2F2AE6222291E6",
+		},
+		{
+			name: "DEAL-192/A",
+			key:  "000102030405060708090A0B0C0D0E0F1011121314151617",
+			pt:   "000102030405060708090A0B0C0D0E0F",
+			ct:   "0F2DF43B7B28105FF2B9F3BAE0694924",
+		},
+		{
+			name: "DEAL-192/B",
+			key:  "133457799BBCDFF11255F9E7911355BD802F17DAAAC805CC",
+			pt:   "0123456789ABCDEF0123456789ABCDEF",
+			ct:   "4CA48F2EE2C6FD6ED60CA25AA5E0683B",
+		},
+		{
+			name: "DEAL-256/A",
+			key:  "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F",
+			pt:   "000102030405060708090A0B0C0D0E0F",
+			ct:   "5B9014B97FDC142A19B54E5107666FE9",
+		},
+		{
+			name: "DEAL-256/B",
+			key:  "133457799BBCDFF11255F9E7911355BD802F17DAAAC805CCFFEDCBA72233DDC0",
+			pt:   "0123456789ABCDEF0123456789ABCDEF",
+			ct:   "5FCCF482921C10209121830976483F53",
+		},
+	}
+
+	for _, v := range vectors {
+		t.Run(v.name, func(t *testing.T) {
+			c := New()
+			if err := c.SetKey(mustHex(t, v.key)); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := c.Encrypt(mustHex(t, v.pt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, mustHex(t, v.ct)) {
+				t.Fatalf("Encrypt = %X, want %s", got, v.ct)
+			}
+
+			back, err := c.Decrypt(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(back, mustHex(t, v.pt)) {
+				t.Fatalf("Decrypt = %X, want %s", back, v.pt)
+			}
+		})
+	}
 }
 
 func TestRoundTripAndManual(t *testing.T) {

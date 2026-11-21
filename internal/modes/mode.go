@@ -26,6 +26,8 @@ type Mode interface {
 
 // ParallelMode is implemented by modes that can process data in independent
 // chunks. The context uses it when the caller explicitly asks for parallelism.
+// A mode may fall back to its sequential implementation for a direction that
+// is inherently serial (for example CBC/CFB encryption).
 type ParallelMode interface {
 	EncryptParallel(bc cipher.BlockCipher, iv, dst, src []byte, workers int) error
 	DecryptParallel(bc cipher.BlockCipher, iv, dst, src []byte, workers int) error
@@ -52,9 +54,10 @@ func NewMode(kind ModeKind, extra ...any) (Mode, error) {
 	}
 }
 
-// check validates the arguments shared by the stream-like modes (CFB, OFB,
-// CTR and Random Delta). These modes do not require the source length to be a
-// multiple of the block size: the last block may be truncated.
+// check validates the arguments shared by modes with a block-sized IV. These
+// modes do not require the source length to be a multiple of the block size:
+// the last block may be truncated. CBC and PCBC add their own multiple check;
+// Random Delta uses its own validation because its IV is empty.
 func check(bc cipher.BlockCipher, iv, dst, src []byte) (int, error) {
 	bs := bc.BlockSize()
 	if len(iv) != bs {

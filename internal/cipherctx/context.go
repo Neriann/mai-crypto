@@ -92,9 +92,9 @@ func (c *CipherContext) Decrypt(data []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// EncryptParallel is Encrypt with explicit parallelism. Modes that support it
-// (ECB and CTR) split independent blocks between workers; the other modes fall
-// back to the sequential implementation.
+// EncryptParallel is Encrypt with explicit parallelism. ECB, CTR and Random
+// Delta split independent blocks between workers; CBC and CFB encryption is
+// inherently serial and falls back to the sequential implementation.
 func (c *CipherContext) EncryptParallel(data []byte, workers int) ([]byte, error) {
 	src, err := c.prepareEncrypt(data)
 	if err != nil {
@@ -112,7 +112,9 @@ func (c *CipherContext) EncryptParallel(data []byte, workers int) ([]byte, error
 	return dst, nil
 }
 
-// DecryptParallel is Decrypt with explicit parallelism.
+// DecryptParallel is Decrypt with explicit parallelism. ECB, CBC, CFB, CTR and
+// Random Delta split independent blocks between workers; other modes fall back
+// to the sequential implementation.
 func (c *CipherContext) DecryptParallel(data []byte, workers int) ([]byte, error) {
 	bs := c.cipher.BlockSize()
 	if c.mode.NeedsPadding() && len(data)%bs != 0 {
@@ -132,6 +134,29 @@ func (c *CipherContext) DecryptParallel(data []byte, workers int) ([]byte, error
 		return c.padding.Unpad(dst, bs)
 	}
 	return dst, nil
+}
+
+// EncryptParallelAsync runs EncryptParallel in a separate goroutine. It
+// combines asynchronous execution with parallel block processing.
+func (c *CipherContext) EncryptParallelAsync(data []byte, workers int) <-chan Result {
+	ch := make(chan Result, 1)
+	go func() {
+		out, err := c.EncryptParallel(data, workers)
+		ch <- Result{Data: out, Err: err}
+		close(ch)
+	}()
+	return ch
+}
+
+// DecryptParallelAsync runs DecryptParallel in a separate goroutine.
+func (c *CipherContext) DecryptParallelAsync(data []byte, workers int) <-chan Result {
+	ch := make(chan Result, 1)
+	go func() {
+		out, err := c.DecryptParallel(data, workers)
+		ch <- Result{Data: out, Err: err}
+		close(ch)
+	}()
+	return ch
 }
 
 // EncryptAsync runs Encrypt in a separate goroutine. The returned channel is
@@ -200,6 +225,54 @@ func (c *CipherContext) DecryptFileAsync(srcPath, dstPath string) <-chan error {
 	ch := make(chan error, 1)
 	go func() {
 		ch <- c.DecryptFile(srcPath, dstPath)
+		close(ch)
+	}()
+	return ch
+}
+
+// EncryptFileParallel reads srcPath, encrypts it using parallel block
+// processing and writes the result to dstPath.
+func (c *CipherContext) EncryptFileParallel(srcPath, dstPath string, workers int) error {
+	data, perm, err := readFile(srcPath)
+	if err != nil {
+		return err
+	}
+	out, err := c.EncryptParallel(data, workers)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dstPath, out, perm)
+}
+
+// DecryptFileParallel reads srcPath, decrypts it using parallel block
+// processing and writes the result to dstPath.
+func (c *CipherContext) DecryptFileParallel(srcPath, dstPath string, workers int) error {
+	data, perm, err := readFile(srcPath)
+	if err != nil {
+		return err
+	}
+	out, err := c.DecryptParallel(data, workers)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dstPath, out, perm)
+}
+
+// EncryptFileParallelAsync runs EncryptFileParallel in a separate goroutine.
+func (c *CipherContext) EncryptFileParallelAsync(srcPath, dstPath string, workers int) <-chan error {
+	ch := make(chan error, 1)
+	go func() {
+		ch <- c.EncryptFileParallel(srcPath, dstPath, workers)
+		close(ch)
+	}()
+	return ch
+}
+
+// DecryptFileParallelAsync runs DecryptFileParallel in a separate goroutine.
+func (c *CipherContext) DecryptFileParallelAsync(srcPath, dstPath string, workers int) <-chan error {
+	ch := make(chan error, 1)
+	go func() {
+		ch <- c.DecryptFileParallel(srcPath, dstPath, workers)
 		close(ch)
 	}()
 	return ch

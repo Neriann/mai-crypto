@@ -225,30 +225,74 @@ func TestNewMode(t *testing.T) {
 	}
 }
 
-func TestCounterAndDelta(t *testing.T) {
+func TestDeltaArithmetic(t *testing.T) {
 	tests := []struct {
-		in   []byte
-		n    uint64
-		want []byte
+		delta1 []byte
+		delta2 []byte
+		index  uint64
+		want   []byte
 	}{
-		{[]byte{0x00, 0x00}, 1, []byte{0x00, 0x01}},
-		{[]byte{0x00, 0xFF}, 1, []byte{0x01, 0x00}},
-		{[]byte{0xFF, 0xFF}, 1, []byte{0x00, 0x00}},
-		{[]byte{0xFF, 0xFF}, 0x0102, []byte{0x01, 0x01}},
+		{[]byte{0x00, 0x00}, []byte{0x00, 0x01}, 0, []byte{0x00, 0x00}},
+		{[]byte{0x00, 0x00}, []byte{0x00, 0x01}, 1, []byte{0x00, 0x01}},
+		{[]byte{0x00, 0xFF}, []byte{0x00, 0x01}, 1, []byte{0x01, 0x00}},
+		{[]byte{0xFF, 0xFF}, []byte{0x00, 0x01}, 1, []byte{0x00, 0x00}},
+		{[]byte{0xFF, 0xFF}, []byte{0x00, 0x01}, 0x0102, []byte{0x01, 0x01}},
 	}
 	for _, tt := range tests {
-		in := append([]byte(nil), tt.in...)
-		addCounter(in, tt.n)
-		if !bytes.Equal(in, tt.want) {
-			t.Fatalf("addCounter(%X, %d) = %X, want %X", tt.in, tt.n, in, tt.want)
+		got := deltaAt(tt.delta1, tt.delta2, tt.index)
+		if !bytes.Equal(got, tt.want) {
+			t.Fatalf("deltaAt(%X, %X, %d) = %X, want %X",
+				tt.delta1, tt.delta2, tt.index, got, tt.want)
 		}
+	}
 
-		dst := append([]byte(nil), tt.in...)
-		add := make([]byte, len(tt.in))
-		addDelta(dst, add)
-		if !bytes.Equal(dst, tt.in) {
-			t.Fatalf("addDelta with zero changed %X to %X", tt.in, dst)
-		}
+	// deltaAt must not modify its inputs.
+	d1 := []byte{0x10, 0x20}
+	d2 := []byte{0x00, 0x01}
+	_ = deltaAt(d1, d2, 99)
+	if !bytes.Equal(d1, []byte{0x10, 0x20}) || !bytes.Equal(d2, []byte{0x00, 0x01}) {
+		t.Fatal("deltaAt mutated its inputs")
+	}
+
+	if got := oneDelta(4); !bytes.Equal(got, []byte{0x00, 0x00, 0x00, 0x01}) {
+		t.Fatalf("oneDelta(4) = %X, want 00000001", got)
+	}
+
+	dst := []byte{0xAA, 0xBB}
+	addDelta(dst, make([]byte, len(dst)))
+	if !bytes.Equal(dst, []byte{0xAA, 0xBB}) {
+		t.Fatalf("addDelta with zero changed %X", dst)
+	}
+}
+
+func TestCTRIsRandomDelta(t *testing.T) {
+	bc := addCipher{bs: 8}
+	iv := []byte{0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0}
+	r := rd{delta1: iv, delta2: oneDelta(8)}
+	src := []byte{
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+		0x10, 0x11, 0x12,
+	}
+
+	ctrOut := make([]byte, len(src))
+	if err := (ctr{}).Encrypt(bc, iv, ctrOut, src); err != nil {
+		t.Fatal(err)
+	}
+	rdOut := make([]byte, len(src))
+	if err := r.Encrypt(bc, nil, rdOut, src); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ctrOut, rdOut) {
+		t.Fatalf("CTR = %X, RD(delta2=1) = %X", ctrOut, rdOut)
+	}
+
+	back := make([]byte, len(src))
+	if err := r.Decrypt(bc, nil, back, ctrOut); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(back, src) {
+		t.Fatalf("RD decrypt of CTR output = %X, want %X", back, src)
 	}
 }
 
@@ -260,7 +304,7 @@ func TestParallelModes(t *testing.T) {
 		src[i] = byte(i)
 	}
 
-	for _, mode := range []Mode{ecb{}, ctr{}} {
+	for _, mode := range []Mode{ecb{}, cbc{}, cfb{}, ctr{}, rdZero()} {
 		pm, ok := mode.(ParallelMode)
 		if !ok {
 			t.Fatalf("%T does not implement ParallelMode", mode)
@@ -306,6 +350,75 @@ func TestParallelPartialCTR(t *testing.T) {
 	}
 	if !bytes.Equal(back, src) {
 		t.Fatalf("partial parallel CTR = %X, want %X", back, src)
+	}
+}
+
+func TestParallelDecryptInPlace(t *testing.T) {
+	bc := addCipher{bs: 8}
+	iv := make([]byte, 8)
+
+	cases := []struct {
+		name string
+		mode Mode
+		src  []byte
+	}{
+		{"cbc", cbc{}, bytes.Repeat([]byte{0x42}, 8*16)},
+		{"cfb-full", cfb{}, bytes.Repeat([]byte{0x43}, 8*16)},
+		{"cfb-partial", cfb{}, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			pm := tt.mode.(ParallelMode)
+
+			ct := make([]byte, len(tt.src))
+			if err := tt.mode.Encrypt(bc, iv, ct, tt.src); err != nil {
+				t.Fatal(err)
+			}
+
+			buf := append([]byte(nil), ct...)
+			if err := pm.DecryptParallel(bc, iv, buf, buf, 4); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf, tt.src) {
+				t.Fatalf("in-place parallel decrypt = %X, want %X", buf, tt.src)
+			}
+		})
+	}
+}
+
+func TestParallelRandomDelta(t *testing.T) {
+	bc := addCipher{bs: 8}
+	r := rd{
+		delta1: []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF},
+		delta2: []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03},
+	}
+	src := make([]byte, 8*20+5)
+	for i := range src {
+		src[i] = byte(i*7 + 3)
+	}
+
+	want := make([]byte, len(src))
+	if err := r.Encrypt(bc, nil, want, src); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, workers := range []int{1, 2, 3, 4, 8} {
+		got := make([]byte, len(src))
+		if err := r.EncryptParallel(bc, nil, got, src, workers); err != nil {
+			t.Fatalf("workers=%d: %v", workers, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("workers=%d: parallel RD ciphertext differs", workers)
+		}
+
+		back := make([]byte, len(src))
+		if err := r.DecryptParallel(bc, nil, back, got, workers); err != nil {
+			t.Fatalf("workers=%d: %v", workers, err)
+		}
+		if !bytes.Equal(back, src) {
+			t.Fatalf("workers=%d: parallel RD round-trip differs", workers)
+		}
 	}
 }
 

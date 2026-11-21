@@ -1,6 +1,7 @@
 // Package demo contains the shared driver used by cmd/demo-des and
-// cmd/demo-deal. It exercises every mode and padding on random data and on
-// synthetic text, image, audio, video and source files.
+// cmd/demo-deal. It exercises every mode and padding on random data, runs the
+// file API on real text, image, audio, video and source files in several
+// modes, and demonstrates asynchronous and parallel processing.
 package demo
 
 import (
@@ -42,6 +43,20 @@ var paddingKinds = []padding.PaddingKind{
 	padding.ISO10126,
 }
 
+// safeRandom returns n random bytes with a non-zero last byte. Zero padding
+// strips trailing zeros, so a random zero at the end would make the Zeros
+// round-trip fail intermittently.
+func safeRandom(n int) ([]byte, error) {
+	data := make([]byte, n)
+	if _, err := rand.Read(data); err != nil {
+		return nil, err
+	}
+	if len(data) > 0 && data[len(data)-1] == 0 {
+		data[len(data)-1] = 1
+	}
+	return data, nil
+}
+
 // Run executes the full demonstration. keySizes contains the key lengths in
 // bytes, blockSize is the cipher block size and fileSize is the target size of
 // each synthetic file.
@@ -49,8 +64,8 @@ func Run(name string, newCipher Factory, keySizes []int, blockSize, fileSize int
 	fmt.Printf("=== %s demo ===\n", name)
 	fmt.Printf("block size: %d bytes, CPU: %d\n", blockSize, runtime.NumCPU())
 
-	data := make([]byte, 4*1024)
-	if _, err := rand.Read(data); err != nil {
+	data, err := safeRandom(4 * 1024)
+	if err != nil {
 		return err
 	}
 
@@ -80,7 +95,7 @@ func Run(name string, newCipher Factory, keySizes []int, blockSize, fileSize int
 }
 
 func runMatrix(name string, newCipher Factory, key []byte, blockSize int, data []byte) error {
-	fmt.Printf("\n  modes x paddings (%d bytes)\n", len(data))
+	fmt.Printf("\n  %s: modes x paddings (%d bytes)\n", name, len(data))
 	fmt.Printf("  %-4s %-10s %8s %10s %10s\n", "mode", "padding", "ct", "encrypt", "decrypt")
 
 	for _, modeKind := range modeKinds {
@@ -133,71 +148,79 @@ func runFiles(name string, newCipher Factory, key []byte, blockSize, fileSize in
 		return err
 	}
 
-	ctx, err := cipherctx.NewCipherContext(
-		key, newCipher(), modes.CBC, padding.PKCS7, make([]byte, blockSize),
-	)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("\n  files (CBC + PKCS#7)\n")
-	fmt.Printf("  %-12s %8s %8s %10s %10s\n", "file", "plain", "cipher", "encrypt", "decrypt")
-
-	for _, s := range samples {
-		start := time.Now()
-		ct, err := ctx.Encrypt(s.data)
-		encDur := time.Since(start)
-		if err != nil {
-			return fmt.Errorf("%s encrypt: %w", s.name, err)
-		}
-
-		start = time.Now()
-		pt, err := ctx.Decrypt(ct)
-		decDur := time.Since(start)
-		if err != nil {
-			return fmt.Errorf("%s decrypt: %w", s.name, err)
-		}
-		if !bytes.Equal(pt, s.data) {
-			return fmt.Errorf("%s: round-trip mismatch", s.name)
-		}
-
-		fmt.Printf("  %-12s %8d %8d %10s %10s\n",
-			s.name, len(s.data), len(ct),
-			encDur.Round(time.Microsecond), decDur.Round(time.Microsecond))
-	}
-
-	// Exercise the file API on the text sample.
 	dir, err := os.MkdirTemp("", "crypto-demo-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
 
-	srcPath := filepath.Join(dir, "source.bin")
-	encPath := filepath.Join(dir, "encrypted.bin")
-	decPath := filepath.Join(dir, "decrypted.bin")
-	if err := os.WriteFile(srcPath, samples[0].data, 0o600); err != nil {
-		return err
+	fileModes := []modes.ModeKind{
+		modes.ECB, modes.CBC, modes.PCBC, modes.CFB,
+		modes.OFB, modes.CTR, modes.RandomDelta,
 	}
-	if err := ctx.EncryptFile(srcPath, encPath); err != nil {
-		return err
+
+	fmt.Printf("\n  %s: real files in several modes (file API)\n", name)
+	fmt.Printf("  %-11s %-5s %8s %8s %10s %10s %s\n",
+		"file", "mode", "plain", "cipher", "encrypt", "decrypt", "status")
+
+	for _, s := range samples {
+		srcPath := filepath.Join(dir, s.name)
+		if err := os.WriteFile(srcPath, s.data, 0o600); err != nil {
+			return err
+		}
+
+		for _, modeKind := range fileModes {
+			ctx, err := cipherctx.NewCipherContext(
+				key,
+				newCipher(),
+				modeKind,
+				padding.PKCS7,
+				modeIV(modeKind, blockSize),
+				modeExtra(modeKind, blockSize)...,
+			)
+			if err != nil {
+				return fmt.Errorf("%s/%s: %w", s.name, modeName(modeKind), err)
+			}
+
+			encPath := filepath.Join(dir, s.name+"."+modeName(modeKind)+".enc")
+			decPath := filepath.Join(dir, s.name+"."+modeName(modeKind)+".dec")
+
+			start := time.Now()
+			if err := ctx.EncryptFile(srcPath, encPath); err != nil {
+				return fmt.Errorf("%s/%s encrypt: %w", s.name, modeName(modeKind), err)
+			}
+			encDur := time.Since(start)
+
+			start = time.Now()
+			if err := ctx.DecryptFile(encPath, decPath); err != nil {
+				return fmt.Errorf("%s/%s decrypt: %w", s.name, modeName(modeKind), err)
+			}
+			decDur := time.Since(start)
+
+			back, err := os.ReadFile(decPath)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(back, s.data) {
+				return fmt.Errorf("%s/%s: file round-trip mismatch", s.name, modeName(modeKind))
+			}
+
+			info, err := os.Stat(encPath)
+			if err != nil {
+				return err
+			}
+
+			fmt.Printf("  %-11s %-5s %8d %8d %10s %10s %s\n",
+				s.name, modeName(modeKind), len(s.data), info.Size(),
+				encDur.Round(time.Microsecond), decDur.Round(time.Microsecond), "OK")
+		}
 	}
-	if err := ctx.DecryptFile(encPath, decPath); err != nil {
-		return err
-	}
-	back, err := os.ReadFile(decPath)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(back, samples[0].data) {
-		return fmt.Errorf("file API: round-trip mismatch")
-	}
-	fmt.Printf("  file API: %s -> %s -> %s OK\n", srcPath, encPath, decPath)
 	return nil
 }
 
 func runAsyncParallel(name string, newCipher Factory, key []byte, blockSize int, data []byte) error {
-	fmt.Printf("\n  async / parallel\n")
+	fmt.Printf("\n  %s: async / parallel\n", name)
+	workers := runtime.NumCPU()
 
 	// Async on CTR.
 	ctx, err := cipherctx.NewCipherContext(
@@ -219,6 +242,20 @@ func runAsyncParallel(name string, newCipher Factory, key []byte, blockSize int,
 	}
 	fmt.Printf("  async CTR: %d bytes OK\n", len(data))
 
+	// Combined asynchronous + parallel CTR.
+	res = <-ctx.EncryptParallelAsync(data, workers)
+	if res.Err != nil {
+		return res.Err
+	}
+	back = <-ctx.DecryptParallelAsync(res.Data, workers)
+	if back.Err != nil {
+		return back.Err
+	}
+	if !bytes.Equal(back.Data, data) {
+		return fmt.Errorf("async parallel CTR round-trip mismatch")
+	}
+	fmt.Printf("  async parallel CTR: workers=%d, %d bytes OK\n", workers, len(data))
+
 	// Parallel ECB.
 	ctx, err = cipherctx.NewCipherContext(
 		key, newCipher(), modes.ECB, padding.PKCS7, nil,
@@ -230,21 +267,100 @@ func runAsyncParallel(name string, newCipher Factory, key []byte, blockSize int,
 	if err != nil {
 		return err
 	}
-	par, err := ctx.EncryptParallel(data, runtime.NumCPU())
+	par, err := ctx.EncryptParallel(data, workers)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(par, seq) {
 		return fmt.Errorf("parallel ECB ciphertext differs from the sequential one")
 	}
-	out, err := ctx.DecryptParallel(par, runtime.NumCPU())
+	out, err := ctx.DecryptParallel(par, workers)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(out, data) {
 		return fmt.Errorf("parallel ECB round-trip mismatch")
 	}
-	fmt.Printf("  parallel ECB: workers=%d, %d bytes OK\n", runtime.NumCPU(), len(data))
+	fmt.Printf("  parallel ECB: workers=%d, %d bytes OK\n", workers, len(data))
+
+	// Parallel decryption of CBC and CFB.
+	for _, kind := range []modes.ModeKind{modes.CBC, modes.CFB} {
+		ctx, err := cipherctx.NewCipherContext(
+			key, newCipher(), kind, padding.PKCS7, modeIV(kind, blockSize),
+		)
+		if err != nil {
+			return err
+		}
+		ct, err := ctx.Encrypt(data)
+		if err != nil {
+			return err
+		}
+		pt, err := ctx.DecryptParallel(ct, workers)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(pt, data) {
+			return fmt.Errorf("parallel %s decryption mismatch", modeName(kind))
+		}
+		fmt.Printf("  parallel %s decryption: workers=%d, %d bytes OK\n",
+			modeName(kind), workers, len(data))
+	}
+
+	// Parallel Random Delta.
+	ctx, err = cipherctx.NewCipherContext(
+		key, newCipher(), modes.RandomDelta, padding.Zeros, nil,
+		modeExtra(modes.RandomDelta, blockSize)...,
+	)
+	if err != nil {
+		return err
+	}
+	seq, err = ctx.Encrypt(data)
+	if err != nil {
+		return err
+	}
+	par, err = ctx.EncryptParallel(data, workers)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(par, seq) {
+		return fmt.Errorf("parallel RD ciphertext differs from the sequential one")
+	}
+	out, err = ctx.DecryptParallel(par, workers)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(out, data) {
+		return fmt.Errorf("parallel RD round-trip mismatch")
+	}
+	fmt.Printf("  parallel RD: workers=%d, %d bytes OK\n", workers, len(data))
+
+	// Combined asynchronous + parallel file API on Random Delta.
+	dir, err := os.MkdirTemp("", "crypto-demo-file-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	srcPath := filepath.Join(dir, "source.bin")
+	encPath := filepath.Join(dir, "encrypted.bin")
+	decPath := filepath.Join(dir, "decrypted.bin")
+	if err := os.WriteFile(srcPath, data, 0o600); err != nil {
+		return err
+	}
+	if err := <-ctx.EncryptFileParallelAsync(srcPath, encPath, workers); err != nil {
+		return err
+	}
+	if err := <-ctx.DecryptFileParallelAsync(encPath, decPath, workers); err != nil {
+		return err
+	}
+	fileBack, err := os.ReadFile(decPath)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(fileBack, data) {
+		return fmt.Errorf("async parallel file API round-trip mismatch")
+	}
+	fmt.Printf("  async parallel file API: workers=%d, %d bytes OK\n", workers, len(data))
 	return nil
 }
 
@@ -264,13 +380,20 @@ func makeSamples(fileSize int) ([]sample, error) {
 		return nil, err
 	}
 
-	return []sample{
+	samples := []sample{
 		{"text.txt", text},
 		{"image.png", img},
 		{"audio.wav", audio},
 		{"video.mp4", video},
 		{"source.go", source},
-	}, nil
+	}
+
+	// Add the project README as an additional real text file when available.
+	if readme, err := makeReadme(); err == nil && len(readme) > 0 {
+		samples = append(samples, sample{"README.md", readme})
+	}
+
+	return samples, nil
 }
 
 func makePNG() ([]byte, error) {
@@ -352,6 +475,14 @@ func makeSource() ([]byte, error) {
 	return data, nil
 }
 
+func makeReadme() ([]byte, error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return nil, fmt.Errorf("cannot locate demo source")
+	}
+	return os.ReadFile(filepath.Join(filepath.Dir(file), "..", "..", "README.md"))
+}
+
 func modeIV(kind modes.ModeKind, blockSize int) []byte {
 	if kind == modes.ECB || kind == modes.RandomDelta {
 		return nil
@@ -364,8 +495,11 @@ func modeExtra(kind modes.ModeKind, blockSize int) []any {
 		return nil
 	}
 	delta1 := make([]byte, blockSize)
+	for i := range delta1 {
+		delta1[i] = byte(0x10 + i)
+	}
 	delta2 := make([]byte, blockSize)
-	delta2[blockSize-1] = 1
+	delta2[blockSize-1] = 3
 	return []any{delta1, delta2}
 }
 
