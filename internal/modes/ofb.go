@@ -15,8 +15,10 @@ func (md ofb) transform(bc cipher.BlockCipher, iv []byte, dst, src []byte) error
 		return err
 	}
 
-	reg := make([]byte, bs)
-	copy(reg, iv)
+	return md.process(bc, append([]byte(nil), iv...), dst, src, bs)
+}
+
+func (ofb) process(bc cipher.BlockCipher, reg, dst, src []byte, bs int) error {
 	block := make([]byte, bs)
 
 	for i := 0; i < len(src); i += bs {

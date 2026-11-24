@@ -5,14 +5,14 @@ import (
 	"crypto/internal/modes"
 	"crypto/internal/padding"
 	"fmt"
-	"os"
 )
 
 type CipherContext struct {
-	cipher  cipher.BlockCipher
-	mode    modes.Mode
-	padding padding.Padding
-	iv      []byte
+	cipher      cipher.BlockCipher
+	mode        modes.Mode
+	padding     padding.Padding
+	zeroPadding bool
+	iv          []byte
 }
 
 // Result is returned by the asynchronous encryption and decryption methods.
@@ -47,7 +47,7 @@ func NewCipherContext(
 		return nil, fmt.Errorf("cipherctx: iv length %d, want %d", got, want)
 	}
 
-	return &CipherContext{cipher: c, mode: m, padding: p, iv: append([]byte(nil), iv...)}, nil
+	return &CipherContext{cipher: c, mode: m, padding: p, zeroPadding: pad == padding.Zeros, iv: append([]byte(nil), iv...)}, nil
 }
 
 func (c *CipherContext) prepareEncrypt(data []byte) ([]byte, error) {
@@ -185,29 +185,13 @@ func (c *CipherContext) DecryptAsync(data []byte) <-chan Result {
 // EncryptFile reads srcPath, encrypts its contents and writes the result to
 // dstPath. The permissions of the source file are reused when possible.
 func (c *CipherContext) EncryptFile(srcPath, dstPath string) error {
-	data, perm, err := readFile(srcPath)
-	if err != nil {
-		return err
-	}
-	out, err := c.Encrypt(data)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dstPath, out, perm)
+	return c.transformFile(srcPath, dstPath, true, false, 0)
 }
 
 // DecryptFile reads srcPath, decrypts its contents and writes the result to
 // dstPath.
 func (c *CipherContext) DecryptFile(srcPath, dstPath string) error {
-	data, perm, err := readFile(srcPath)
-	if err != nil {
-		return err
-	}
-	out, err := c.Decrypt(data)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dstPath, out, perm)
+	return c.transformFile(srcPath, dstPath, false, false, 0)
 }
 
 // EncryptFileAsync runs EncryptFile in a separate goroutine.
@@ -233,29 +217,13 @@ func (c *CipherContext) DecryptFileAsync(srcPath, dstPath string) <-chan error {
 // EncryptFileParallel reads srcPath, encrypts it using parallel block
 // processing and writes the result to dstPath.
 func (c *CipherContext) EncryptFileParallel(srcPath, dstPath string, workers int) error {
-	data, perm, err := readFile(srcPath)
-	if err != nil {
-		return err
-	}
-	out, err := c.EncryptParallel(data, workers)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dstPath, out, perm)
+	return c.transformFile(srcPath, dstPath, true, true, workers)
 }
 
 // DecryptFileParallel reads srcPath, decrypts it using parallel block
 // processing and writes the result to dstPath.
 func (c *CipherContext) DecryptFileParallel(srcPath, dstPath string, workers int) error {
-	data, perm, err := readFile(srcPath)
-	if err != nil {
-		return err
-	}
-	out, err := c.DecryptParallel(data, workers)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dstPath, out, perm)
+	return c.transformFile(srcPath, dstPath, false, true, workers)
 }
 
 // EncryptFileParallelAsync runs EncryptFileParallel in a separate goroutine.
@@ -276,16 +244,4 @@ func (c *CipherContext) DecryptFileParallelAsync(srcPath, dstPath string, worker
 		close(ch)
 	}()
 	return ch
-}
-
-func readFile(path string) ([]byte, os.FileMode, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	return data, info.Mode().Perm(), nil
 }
