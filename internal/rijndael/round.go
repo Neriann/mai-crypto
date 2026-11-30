@@ -29,7 +29,7 @@ var _ cipher.RoundTransformer = Round{}
 // To get a round that uses the reduction polynomial a [Cipher] was configured
 // with, use [Cipher.Round] instead.
 func NewRound(final bool) Round {
-	field, err := gf256.NewField(aesModulus)
+	field, err := gf256.NewField(AESModulus)
 	if err != nil {
 		err = fmt.Errorf("rijndael: default reduction polynomial: %w", err)
 	}

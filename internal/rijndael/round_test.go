@@ -130,7 +130,7 @@ func TestRoundCompositionMatchesEncrypt(t *testing.T) {
 func TestNewRoundMatchesAESField(t *testing.T) {
 	rng := rand.New(rand.NewSource(23))
 	for _, blockSize := range blockSizes {
-		c := mustCipher(t, blockSize, blockSize, aesModulus)
+		c := mustCipher(t, blockSize, blockSize, AESModulus)
 		state := randomBytes(rng, blockSize)
 		roundKey := randomBytes(rng, blockSize)
 

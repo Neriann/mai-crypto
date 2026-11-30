@@ -92,10 +92,10 @@ const (
 	KeySize256 = 32
 )
 
-// aesModulus is the AES reduction polynomial x^8 + x^4 + x^3 + x + 1. It is
+// AESModulus is the AES reduction polynomial x^8 + x^4 + x^3 + x + 1. It is
 // used only by the standalone [NewRound] constructor, which has no modulus
 // argument; ciphers created with [New] use their configured field.
-const aesModulus = 0x1B
+const AESModulus = 0x1B
 
 var (
 	_ cipher.BlockCipher      = (*Cipher)(nil)

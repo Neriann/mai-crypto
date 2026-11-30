@@ -2,7 +2,7 @@ package main
 
 import (
 	"crypto/internal/cipherctx"
-	"crypto/internal/des"
+	"crypto/internal/rijndael"
 	"crypto/internal/modes"
 	"crypto/internal/padding"
 	"fmt"
@@ -19,15 +19,20 @@ func main() {
 	input := os.Args[2]
 	output := os.Args[3]
 
-	// DES: key 8 byte
-	key := []byte("12345678")
+	// AES: key 16 byte
+	key := []byte("1234567890123456")
 
-	// CTR: IV size 8 byte
-	iv := []byte("abcdefgh")
+	// CTR: IV size 16 byte
+	iv := []byte("abcdefghijklmnop")
+	
+	rijndael, err := rijndael.New(rijndael.BlockSize128, rijndael.KeySize128, rijndael.AESModulus)
+	if err != nil {
+		panic(err)
+	}
 
 	ctx, err := cipherctx.NewCipherContext(
 		key,
-		des.New(),
+		rijndael,
 		modes.CTR,
 		padding.Zeros,
 		iv,
