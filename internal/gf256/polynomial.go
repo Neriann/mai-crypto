@@ -178,46 +178,6 @@ func polyMod(a, f Polynomial) Polynomial {
 	return r
 }
 
-// polyGCD returns the greatest common divisor of a and b. Since every
-// polynomial is monic in this representation the gcd is monic as well.
-func polyGCD(a, b Polynomial) Polynomial {
-	a, b = clonePoly(a), clonePoly(b)
-	for len(b) > 0 {
-		a, b = b, polyMod(a, b)
-	}
-	return a
-}
-
-// spreadBits maps every byte to its bit-interleaved value: bit i of b moves
-// to bit 2*i. It is used for fast squaring.
-var spreadBits = func() [256]uint16 {
-	var t [256]uint16
-	for b := 0; b < 256; b++ {
-		for i := 0; i < 8; i++ {
-			if b>>uint(i)&1 != 0 {
-				t[b] |= 1 << uint(2*i)
-			}
-		}
-	}
-	return t
-}()
-
-// polySquare returns p*p over GF(2). Squaring is linear in characteristic
-// two, so it only spreads the coefficients to the even positions.
-func polySquare(p Polynomial) Polynomial {
-	p = normalize(p)
-	if len(p) == 0 {
-		return nil
-	}
-	r := make(Polynomial, 2*len(p))
-	for i, v := range p {
-		s := spreadBits[v]
-		r[2*i] ^= byte(s)
-		r[2*i+1] ^= byte(s >> 8)
-	}
-	return normalize(r)
-}
-
 // polySqrt returns the square root of the perfect square p, that is the
 // polynomial q with q*q == p. Coefficients of odd powers of x are ignored,
 // so callers must only pass perfect squares.
@@ -239,21 +199,6 @@ func polySqrt(p Polynomial) Polynomial {
 			k := pos / 2
 			r[k/8] |= 1 << uint(k%8)
 		}
-	}
-	return normalize(r)
-}
-
-// polyDerivative returns the formal derivative of p. In characteristic two
-// only coefficients of odd powers of x survive, each shifting one position
-// down: (x^k)' is x^(k-1) for odd k and zero for even k.
-func polyDerivative(p Polynomial) Polynomial {
-	p = normalize(p)
-	if len(p) == 0 {
-		return nil
-	}
-	r := make(Polynomial, len(p))
-	for i, v := range p {
-		r[i] = (v & 0xAA) >> 1
 	}
 	return normalize(r)
 }

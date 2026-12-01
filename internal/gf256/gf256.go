@@ -25,17 +25,13 @@
 //
 // Because the operations are field operations only for an irreducible
 // modulus, [Service.Mul] and [Service.Inverse] validate the modulus on every
-// call with Rabin's irreducibility test; [NewField] performs the same check
-// once and returns a [Field] whose operations are unchecked. Arbitrary
-// degree irreducibility testing in [Service.IsIrreduciblePolynomial] also
-// uses Rabin's criterion, and [Service.IrreduciblePolynomials] is computed
-// by testing all 256 possible modulus bytes rather than hard-coded.
+// call by trial division. [NewField] performs the same check once and returns
+// a [Field] whose operations are unchecked. [Service.IsIrreduciblePolynomial]
+// uses trial division for arbitrary degrees, and [Service.IrreduciblePolynomials]
+// tests all 256 possible modulus bytes.
 //
-// Factorization first separates square-free parts with the formal derivative
-// and polynomial gcds (the derivative of a square vanishes in characteristic
-// two, so perfect squares are halved), then factors each square-free part
-// with Berlekamp's algorithm, which computes the kernel of the q-matrix over
-// GF(2) and splits factors by gcd with nonconstant kernel elements.
+// Factorization extracts each divisor by repeated division, in increasing
+// degree. Both algorithms have exponential worst-case running time.
 //
 // # Error convention
 //

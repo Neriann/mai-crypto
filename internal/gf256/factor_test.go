@@ -255,9 +255,8 @@ func TestFactorRandomProducts(t *testing.T) {
 	}
 }
 
-// TestFactorRandomPolynomials exercises the square-free decomposition and
-// Berlekamp splitting on arbitrary polynomials, perfect squares and
-// polynomials with forced repeated factors.
+// TestFactorRandomPolynomials covers arbitrary polynomials, perfect squares
+// and polynomials with forced repeated factors.
 func TestFactorRandomPolynomials(t *testing.T) {
 	s := gf256.Service{}
 	rng := rand.New(rand.NewSource(424242))

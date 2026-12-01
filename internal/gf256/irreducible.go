@@ -12,28 +12,23 @@ func polyModUint16(a, b uint16) uint16 {
 	return a
 }
 
-// gcdUint16 returns the greatest common divisor of polynomials packed into
-// uint16 values.
-func gcdUint16(a, b uint16) uint16 {
-	for b != 0 {
-		a, b = b, polyModUint16(a, b)
-	}
-	return a
-}
-
-// isIrreducibleByte applies Rabin's criterion to x^8 + bits(m). The degree
-// is eight, so the only prime divisor of the degree is two and it suffices
-// to check x^(2^8) == x and gcd(x^(2^4) + x, f) == 1 modulo f.
+// isIrreducibleByte checks x^8 + bits(m) over GF(2).
 func isIrreducibleByte(m byte) bool {
 	f := uint16(m) | 0x100
-	h := byte(0x02) // the polynomial x
-	for k := 1; k <= 8; k++ {
-		h = squareByte(h, m)
-		if k == 4 && gcdUint16(uint16(h)^0x02, f) != 1 {
-			return false
+	// By the factor theorem, roots 0 and 1 give factors x and x+1.
+	if f&1 == 0 || bits.OnesCount16(f)&1 == 0 {
+		return false
+	}
+	// A proper factor must occur at or below half the degree of f if f is reducible.
+	for d := 2; d <= 4; d++ {
+		leading := uint16(1) << d
+		for divisor := leading; divisor < leading<<1; divisor++ {
+			if polyModUint16(f, divisor) == 0 {
+				return false
+			}
 		}
 	}
-	return h == 0x02
+	return true
 }
 
 // IsIrreducible reports whether x^8 + bits(modulus) is irreducible over
@@ -55,19 +50,7 @@ func (Service) IrreduciblePolynomials() []byte {
 }
 
 // IsIrreduciblePolynomial reports whether p is irreducible over GF(2).
-//
-// The zero polynomial and nonzero constants are not irreducible, since
-// irreducibles must be non-units of positive degree, while every
-// degree-one polynomial is irreducible. Higher degrees use Rabin's
-// criterion: p is irreducible exactly when x^(2^n) == x modulo p and
-// gcd(x^(2^(n/q)) - x, p) == 1 for every prime divisor q of n, where n is
-// the degree of p.
-func (Service) IsIrreduciblePolynomial(p Polynomial) bool { return isIrreduciblePoly(p) }
-
-// isIrreduciblePoly implements Rabin's irreducibility criterion. h tracks
-// x^(2^k) modulo p, starting from x for k = 0 and squaring for every next
-// k.
-func isIrreduciblePoly(p Polynomial) bool {
+func (Service) IsIrreduciblePolynomial(p Polynomial) bool {
 	p = normalize(p)
 	n := degreeOf(p)
 	switch {
@@ -76,36 +59,53 @@ func isIrreduciblePoly(p Polynomial) bool {
 	case n == 1:
 		return true
 	}
-	x := Polynomial{0x02}
-	check := make([]bool, n+1)
-	for _, q := range primeDivisors(n) {
-		check[n/q] = true
+
+	// f(0) is the constant coefficient and f(1) is the parity of the set bits.
+	if p[0]&1 == 0 {
+		return false
 	}
-	h := clonePoly(x)
-	for k := 1; k <= n; k++ {
-		h = polyMod(polySquare(h), p)
-		if check[k] && !equalPoly(polyGCD(xorPoly(h, x), p), Polynomial{0x01}) {
-			return false
+	parity := 0
+	for _, coefficients := range p {
+		parity ^= bits.OnesCount8(coefficients) & 1
+	}
+	if parity == 0 {
+		return false
+	}
+	for d := 2; d <= n/2; d++ {
+		for divisor := newTrialDivisor(d); ; {
+			if len(polyMod(p, divisor)) == 0 {
+				return false
+			}
+			if !nextTrialDivisor(divisor, d) {
+				break
+			}
 		}
 	}
-	return equalPoly(h, x)
+	return true
 }
 
-// primeDivisors returns the distinct prime divisors of n in ascending
-// order.
-func primeDivisors(n int) []int {
-	var out []int
-	for d := 2; d*d <= n; d++ {
-		if n%d != 0 {
-			continue
+// newTrialDivisor returns x^d, the first monic divisor of degree d.
+func newTrialDivisor(d int) Polynomial {
+	p := make(Polynomial, d/8+1)
+	p[d/8] = 1 << (d % 8)
+	return p
+}
+
+// nextTrialDivisor increments the lower d bits with carry between bytes.
+func nextTrialDivisor(p Polynomial, d int) bool {
+	for i := range p[:len(p)-1] {
+		if p[i] != 0xFF {
+			p[i]++
+			return true
 		}
-		out = append(out, d)
-		for n%d == 0 {
-			n /= d
-		}
+		p[i] = 0
 	}
-	if n > 1 {
-		out = append(out, n)
+	// The last divisor of this degree has all coefficients set.
+	last := len(p) - 1
+	max := byte((uint16(2) << (d % 8)) - 1)
+	if p[last] == max {
+		return false
 	}
-	return out
+	p[last]++
+	return true
 }

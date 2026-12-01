@@ -2,6 +2,7 @@ package gf256_test
 
 import (
 	"bytes"
+	"math/bits"
 	"testing"
 
 	"crypto/internal/gf256"
@@ -37,10 +38,25 @@ func TestIrreduciblePolynomials(t *testing.T) {
 		set[m] = true
 	}
 	brute := make(map[byte]bool, 30)
+	afterX, afterXPlusOne := 0, 0
 	for m := 0; m < 256; m++ {
-		if s.IsIrreducible(byte(m)) {
+		f := uint16(m) | 0x100
+		if f&1 != 0 {
+			afterX++
+			if bits.OnesCount16(f)&1 != 0 {
+				afterXPlusOne++
+			}
+		}
+		irreducible := s.IsIrreducible(byte(m))
+		if general := s.IsIrreduciblePolynomial(gf256.ModulusPolynomial(byte(m))); general != irreducible {
+			t.Fatalf("irreducibility checks disagree for modulus %#02x", m)
+		}
+		if irreducible {
 			brute[byte(m)] = true
 		}
+	}
+	if afterX != 128 || afterXPlusOne != 64 {
+		t.Fatalf("candidate counts after linear divisors = %d, %d, want 128, 64", afterX, afterXPlusOne)
 	}
 	if len(brute) != len(set) {
 		t.Fatalf("brute-force scan found %d irreducible moduli, IrreduciblePolynomials returned %d",

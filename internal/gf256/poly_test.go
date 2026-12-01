@@ -188,3 +188,119 @@ func TestPrimeDivisors(t *testing.T) {
 		}
 	}
 }
+
+// polyGCD returns the greatest common divisor of a and b. Since every
+// polynomial is monic in this representation the gcd is monic as well.
+func polyGCD(a, b Polynomial) Polynomial {
+	a, b = clonePoly(a), clonePoly(b)
+	for len(b) > 0 {
+		a, b = b, polyMod(a, b)
+	}
+	return a
+}
+
+// spreadBits maps every byte to its bit-interleaved value: bit i of b moves
+// to bit 2*i. It is used for fast squaring.
+var spreadBits = func() [256]uint16 {
+	var t [256]uint16
+	for b := 0; b < 256; b++ {
+		for i := 0; i < 8; i++ {
+			if b>>uint(i)&1 != 0 {
+				t[b] |= 1 << uint(2*i)
+			}
+		}
+	}
+	return t
+}()
+
+// polySquare returns p*p over GF(2). Squaring is linear in characteristic
+// two, so it only spreads the coefficients to the even positions.
+func polySquare(p Polynomial) Polynomial {
+	p = normalize(p)
+	if len(p) == 0 {
+		return nil
+	}
+	r := make(Polynomial, 2*len(p))
+	for i, v := range p {
+		s := spreadBits[v]
+		r[2*i] ^= byte(s)
+		r[2*i+1] ^= byte(s >> 8)
+	}
+	return normalize(r)
+}
+
+// polyDerivative returns the formal derivative of p. In characteristic two
+// only coefficients of odd powers of x survive, each shifting one position
+// down: (x^k)' is x^(k-1) for odd k and zero for even k.
+func polyDerivative(p Polynomial) Polynomial {
+	p = normalize(p)
+	if len(p) == 0 {
+		return nil
+	}
+	r := make(Polynomial, len(p))
+	for i, v := range p {
+		r[i] = (v & 0xAA) >> 1
+	}
+	return normalize(r)
+}
+
+// comparePoly orders polynomials by their integer value with the most
+// significant byte first and returns -1, 0 or 1.
+func comparePoly(a, b Polynomial) int {
+	a, b = normalize(a), normalize(b)
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	for i := len(a) - 1; i >= 0; i-- {
+		if a[i] == b[i] {
+			continue
+		}
+		if a[i] < b[i] {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// primeDivisors returns the distinct prime divisors of n in ascending
+// order.
+func primeDivisors(n int) []int {
+	var out []int
+	for d := 2; d*d <= n; d++ {
+		if n%d != 0 {
+			continue
+		}
+		out = append(out, d)
+		for n%d == 0 {
+			n /= d
+		}
+	}
+	if n > 1 {
+		out = append(out, n)
+	}
+	return out
+}
+
+func TestTrialDivisorCarry(t *testing.T) {
+	const degree = 65
+	p := newTrialDivisor(degree)
+	if degreeOf(p) != degree || p[8] != 2 {
+		t.Fatalf("first divisor = % X, want x^65", p)
+	}
+	for i := range p[:8] {
+		p[i] = 0xFF
+	}
+	if !nextTrialDivisor(p, degree) || !equalPoly(p, Polynomial{8: 3}) {
+		t.Fatalf("divisor after carry = % X, want x^65 + x^64", p)
+	}
+	for i := range p[:8] {
+		p[i] = 0xFF
+	}
+	if nextTrialDivisor(p, degree) {
+		t.Fatal("enumeration continued past the last divisor of degree 65")
+	}
+}
