@@ -1,0 +1,95 @@
+package filestore
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func TestConcurrentCreate(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, tt := range []struct {
+		name, directory string
+		save            func([]byte) error
+	}{
+		{"account", "accounts", func(data []byte) error { return store.SaveAccount("same", data) }},
+		{"file", filepath.Join("files", "alice"), func(data []byte) error { return store.Save("alice", "same", data) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const workers = 16
+			start := make(chan struct{})
+			results := make(chan error, workers)
+			var group sync.WaitGroup
+			for i := range workers {
+				group.Go(func() {
+					<-start
+					results <- tt.save([]byte{byte(i)})
+				})
+			}
+			close(start)
+			group.Wait()
+			close(results)
+			success := 0
+			for err := range results {
+				switch {
+				case err == nil:
+					success++
+				case !errors.Is(err, ErrConflict):
+					t.Errorf("unexpected error: %v", err)
+				}
+			}
+			if success != 1 {
+				t.Fatalf("successful writes: %d", success)
+			}
+			entries, err := os.ReadDir(filepath.Join(root, tt.directory))
+			if err != nil || len(entries) != 1 || entries[0].Name() != "same" {
+				t.Errorf("entries after concurrent writes: %v, %v", entries, err)
+			}
+		})
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	in, err := reopened.OpenFile("alice", "same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	data, err := io.ReadAll(in)
+	if err != nil || len(data) != 1 || data[0] >= 16 {
+		t.Errorf("reopened file: %x, %v", data, err)
+	}
+}
+
+func TestRejectUnsafeNames(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, name := range []string{"", ".", "..", "../alice", "/absolute", "a/b", "a\\b", "a\x00b", ".tmp-secret"} {
+		if err := store.Save("alice", name, nil); !errors.Is(err, ErrName) {
+			t.Errorf("Save %q: %v", name, err)
+		}
+		if err := store.Delete("alice", name); !errors.Is(err, ErrName) {
+			t.Errorf("Delete %q: %v", name, err)
+		}
+	}
+	if _, err := store.List("../accounts"); !errors.Is(err, ErrName) {
+		t.Errorf("List: %v", err)
+	}
+}

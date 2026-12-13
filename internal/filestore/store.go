@@ -1,0 +1,151 @@
+package filestore
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"regexp"
+
+	"coursework/internal/fileapi"
+)
+
+var (
+	ErrName     = errors.New("invalid login or file name")
+	ErrConflict = errors.New("already exists")
+	ErrNotFound = errors.New("file not found")
+)
+
+var (
+	loginPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	namePattern  = regexp.MustCompile(`^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$`)
+)
+
+func ValidLogin(login string) bool { return loginPattern.MatchString(login) }
+
+func ValidName(name string) bool {
+	return len(name) <= 200 && namePattern.MatchString(name)
+}
+
+type Store struct {
+	root *os.Root
+}
+
+func Open(directory string) (*Store, error) {
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"accounts", "files"} {
+		if err := root.MkdirAll(name, 0700); err != nil {
+			root.Close()
+			return nil, err
+		}
+	}
+	return &Store{root: root}, nil
+}
+
+func (s *Store) Close() error { return s.root.Close() }
+
+func (s *Store) SaveAccount(login string, data []byte) error {
+	if !ValidLogin(login) {
+		return ErrName
+	}
+	return s.create("accounts", login, data)
+}
+
+func (s *Store) Account(login string) ([]byte, error) {
+	if !ValidLogin(login) {
+		return nil, ErrName
+	}
+	return s.root.ReadFile(path.Join("accounts", login))
+}
+
+func (s *Store) Save(login, name string, data []byte) error {
+	if !ValidLogin(login) || !ValidName(name) {
+		return ErrName
+	}
+	dir := path.Join("files", login)
+	if err := s.root.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return s.create(dir, name, data)
+}
+
+func (s *Store) create(dir, name string, data []byte) error {
+	random := make([]byte, 16)
+	rand.Read(random)
+	temp := path.Join(dir, ".tmp-"+hex.EncodeToString(random))
+	out, err := s.root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer s.root.Remove(temp)
+	_, writeErr := out.Write(data)
+	closeErr := out.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	if err := s.root.Link(temp, path.Join(dir, name)); errors.Is(err, fs.ErrExist) {
+		return ErrConflict
+	} else {
+		return err
+	}
+}
+
+func (s *Store) List(login string) ([]fileapi.File, error) {
+	if !ValidLogin(login) {
+		return nil, ErrName
+	}
+	dir := path.Join("files", login)
+	entries, err := fs.ReadDir(s.root.FS(), dir)
+	files := make([]fileapi.File, 0, len(entries))
+	if errors.Is(err, fs.ErrNotExist) {
+		return files, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !ValidName(entry.Name()) || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, fileapi.File{Path: "/" + path.Join(dir, entry.Name()), Size: info.Size()})
+	}
+	return files, nil
+}
+
+func (s *Store) OpenFile(login, name string) (io.ReadCloser, error) {
+	if !ValidLogin(login) || !ValidName(name) {
+		return nil, ErrName
+	}
+	file, err := s.root.Open(path.Join("files", login, name))
+	return file, missing(err)
+}
+
+func (s *Store) Delete(login, name string) error {
+	if !ValidLogin(login) || !ValidName(name) {
+		return ErrName
+	}
+	return missing(s.root.Remove(path.Join("files", login, name)))
+}
+
+func missing(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return ErrNotFound
+	}
+	return err
+}
