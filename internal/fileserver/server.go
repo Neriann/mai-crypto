@@ -1,0 +1,124 @@
+package fileserver
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+
+	"coursework/internal/fileapi"
+	"coursework/internal/filecrypt"
+	"coursework/internal/filestore"
+)
+
+type Server struct {
+	store    *filestore.Store
+	mu       sync.Mutex
+	sessions map[[sha256.Size]byte]session
+}
+
+func New(store *filestore.Store) http.Handler {
+	s := &Server{store: store, sessions: make(map[[sha256.Size]byte]session)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+fileapi.Register, func(w http.ResponseWriter, r *http.Request) {
+		s.credentials(w, r, true)
+	})
+	mux.HandleFunc("POST "+fileapi.Login, func(w http.ResponseWriter, r *http.Request) {
+		s.credentials(w, r, false)
+	})
+	mux.HandleFunc("GET "+fileapi.Files, s.withLogin(s.list))
+	mux.HandleFunc("PUT "+fileapi.Files+"/{name}", s.withLogin(s.save))
+	mux.HandleFunc("GET "+fileapi.Files+"/{name}", s.withLogin(s.download))
+	mux.HandleFunc("DELETE "+fileapi.Files+"/{name}", s.withLogin(s.delete))
+	return mux
+}
+
+func (s *Server) withLogin(action func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		login, ok := s.login(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			fail(w, http.StatusUnauthorized, "authorization required")
+			return
+		}
+		action(w, r, login)
+	}
+}
+
+func (s *Server) list(w http.ResponseWriter, _ *http.Request, login string) {
+	files, err := s.store.List(login)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, files)
+}
+
+func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
+	name := r.PathValue("name")
+	if !filestore.ValidName(name) {
+		storeError(w, filestore.ErrName)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, filecrypt.MaxEnvelope))
+	var limit *http.MaxBytesError
+	switch {
+	case errors.As(err, &limit):
+		fail(w, http.StatusRequestEntityTooLarge, "file exceeds size limit")
+		return
+	case err != nil || len(data) == 0:
+		fail(w, http.StatusBadRequest, "invalid file body")
+		return
+	}
+	if err := s.store.Save(login, name, data); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) {
+	file, err := s.store.OpenFile(login, r.PathValue("name"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	io.Copy(w, file)
+}
+
+func (s *Server) delete(w http.ResponseWriter, r *http.Request, login string) {
+	if err := s.store.Delete(login, r.PathValue("name")); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func storeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, filestore.ErrName):
+		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, filestore.ErrConflict):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, filestore.ErrNotFound):
+		fail(w, http.StatusNotFound, err.Error())
+	default:
+		fail(w, http.StatusInternalServerError, "storage error")
+	}
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, fileapi.Error{Message: message})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
+}
