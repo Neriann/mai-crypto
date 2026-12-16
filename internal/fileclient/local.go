@@ -107,7 +107,9 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		startPhase(ctx, Publish, 0)
+		if phase := startPhase(ctx, Publish, 0); phase != nil {
+			phase.bytes.Store(received)
+		}
 		return os.Link(out.Name(), destination)
 	})
 }

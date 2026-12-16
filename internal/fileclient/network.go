@@ -161,7 +161,9 @@ func (c *Client) send(ctx context.Context, method, route, token, kind string, bo
 				p := ctx.Value(progressKey{}).(*Progress)
 				trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 					if info.Err == nil && reader.phase.bytes.Load() == op.Size {
-						p.current.CompareAndSwap(reader.phase, &phase{stage: Confirm, start: time.Now()})
+						confirmed := &phase{stage: Confirm, start: time.Now()}
+						confirmed.bytes.Store(op.Size)
+						p.current.CompareAndSwap(reader.phase, confirmed)
 					}
 				}}
 				req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))

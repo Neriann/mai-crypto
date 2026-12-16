@@ -1,0 +1,280 @@
+package filecli
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"coursework/internal/fileapi"
+	"coursework/internal/fileclient"
+)
+
+type task struct {
+	id                  int
+	command, name, path string
+	progress            fileclient.Progress
+	cancel              context.CancelFunc
+	stopping            bool
+}
+
+func (t *task) label() string {
+	name := t.name
+	if op := t.progress.Operation(); op.Name != "" {
+		name = op.Name
+	}
+	return strings.TrimSpace(fmt.Sprintf("#%d %s %s", t.id, t.command, name))
+}
+
+type outcome struct {
+	job                     *task
+	token, user, name, text string
+	kind                    tone
+	err                     error
+}
+type tone int
+
+const (
+	normal tone = iota
+	accent
+	success
+	warning
+	failure
+	muted
+)
+
+type message struct {
+	style tone
+	text  string
+}
+type terminal struct {
+	ctx                  context.Context
+	client               *fileclient.Client
+	token, user          string
+	serial               int
+	jobs                 []*task
+	results              chan outcome
+	waits                []int
+	barrier              string
+	log                  []message
+	scroll               int
+	wrapped              []message
+	wrapWidth, lastEntry int
+	mono, paste          bool
+	form                 string
+	values               []string
+	input                []rune
+	cursor, index        int
+	history              []string
+	draft, hint          string
+}
+
+func newUI(ctx context.Context, c *fileclient.Client) *terminal {
+	u := &terminal{ctx: ctx, client: c, results: make(chan outcome, MAX_THREADS+2)}
+	u.note(accent, "Файловый клиент")
+	u.note(normal, "login      Войти в аккаунт\nregister   Создать аккаунт\nhelp       Команды и примеры")
+	return u
+}
+func (u *terminal) note(style tone, text string) {
+	u.wrapped = nil
+	u.log = append(u.log, message{style, clean(text)})
+	if len(u.log) > 1500 {
+		u.log = u.log[1:]
+	}
+}
+func (u *terminal) busy(command string) bool {
+	for _, t := range u.jobs {
+		if t.command == command {
+			return true
+		}
+	}
+	return false
+}
+func (u *terminal) start(command string, args []string) {
+	// Server cancellation remains available even with all transfer slots busy.
+	if command == "cancel" && u.busy("cancel") {
+		u.hint = "Уже запрошена отмена"
+		return
+	}
+	if command != "cancel" && len(u.jobs) >= MAX_THREADS {
+		u.note(warning, "! Заняты четыре слота. Повторите после завершения задачи.")
+		return
+	}
+	u.serial++
+	ctx, cancel := context.WithCancel(u.ctx)
+	t := &task{id: u.serial, command: command, cancel: cancel}
+	switch command {
+	case "upload", "download":
+		t.name = args[0]
+		t.path = args[1]
+	case "delete", "resume", "status", "cancel":
+		t.name = args[0]
+	}
+	u.jobs = append(u.jobs, t)
+	u.note(muted, "… "+t.label()+" "+t.path)
+	token := u.token
+	go func() {
+		r := execute(fileclient.WithProgress(ctx, &t.progress), u.client, t, token, args)
+		// Local interruption and remote cancellation are distinct outcomes.
+		if op := t.progress.Operation(); ctx.Err() != nil && op.ID != "" && r.err != nil && u.ctx.Err() == nil {
+			r = operation(u.ctx, u.client, t, token, op.ID, true)
+		}
+		select {
+		case u.results <- r:
+		case <-u.ctx.Done():
+		}
+	}()
+}
+func operation(ctx context.Context, c *fileclient.Client, t *task, token, id string, cancel bool) outcome {
+	if cancel {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, 8*time.Second)
+		defer stop()
+	}
+	o, e := c.Operation(ctx, token, id, cancel)
+	r := outcome{job: t, name: o.Name, err: e, text: fmt.Sprintf("%s · %s · %d Б", id, o.Status, o.Size)}
+	if e != nil {
+		r.kind = warning
+		if cancel {
+			r.text = "результат отмены неизвестен · status " + id
+		} else {
+			r.text = "результат неизвестен · " + id
+		}
+	} else if o.Status == fileapi.Cancelled {
+		r.kind = warning
+	} else if o.Status == fileapi.Pending {
+		r.kind = accent
+	}
+	return r
+}
+func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a []string) outcome {
+	r := outcome{job: t}
+	switch t.command {
+	case "login":
+		r.user = a[0]
+		r.token, r.err = c.Login(ctx, a[0], a[1])
+	case "register":
+		r.err = c.Register(ctx, a[0], a[1])
+	case "logout":
+		req, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		r.err = c.Logout(req, token)
+		if r.err != nil {
+			r.kind = warning
+			r.text = "локальный выход выполнен, отзыв сессии не подтверждён"
+		}
+	case "delete":
+		r.err = c.Delete(ctx, token, a[0])
+	case "resume":
+		r.err = c.Resume(ctx, token, a[0])
+	case "status", "cancel":
+		return operation(ctx, c, t, token, a[0], t.command == "cancel")
+	case "upload", "download":
+		key, e := hex.DecodeString(a[3])
+		if e != nil {
+			r.err = errors.New("неверный формат ключа")
+			break
+		}
+		if t.command == "upload" {
+			r.err = c.UploadFile(ctx, token, a[0], a[2], key, a[1])
+		} else {
+			r.err = c.DownloadFile(ctx, token, a[0], a[2], key, a[1])
+		}
+	case "list":
+		files, e := c.List(ctx, token)
+		r.err = e
+		var lines strings.Builder
+		for _, f := range files {
+			fmt.Fprintf(&lines, "\n#%d  %s  ·  %d Б", t.id, f.Path, f.Size)
+		}
+		if e == nil {
+			r.text = fmt.Sprintf("файлов: %d%s", len(files), lines.String())
+		}
+	case "operations":
+		ids, e := c.Local(token)
+		if e != nil {
+			r.err = e
+			break
+		}
+		list, e := c.Operations(ctx, token)
+		r.err = e
+		var lines strings.Builder
+		fmt.Fprintf(&lines, "локальные ID: %v", ids)
+		for _, o := range list {
+			fmt.Fprintf(&lines, "\n#%d  %s  %s  %s  %d Б", t.id, o.Name, o.Status, o.ID, o.Size)
+		}
+		r.text = lines.String()
+	}
+	return r
+}
+func (u *terminal) finish(r outcome) {
+	t := r.job
+	i := slices.Index(u.jobs, t)
+	if i < 0 {
+		return
+	}
+	u.jobs = slices.Delete(u.jobs, i, i+1)
+	t.cancel()
+	if r.name != "" {
+		t.name = r.name
+	}
+	if t.command == "login" && r.err == nil {
+		u.token, u.user = r.token, r.user
+	}
+	label := t.label()
+	if r.kind == normal {
+		switch {
+		case r.err == nil:
+			r.kind = success
+		case errors.Is(r.err, fileclient.ErrCancelled):
+			r.kind = warning
+			r.text = "cancelled"
+		case errors.Is(r.err, context.Canceled):
+			r.kind = warning
+			r.text = "локальная задача остановлена"
+		case t.progress.Operation().ID != "" && strings.Contains(r.err.Error(), "неизвестен"):
+			r.kind = warning
+			r.text = "проверьте status"
+		default:
+			r.kind = failure
+		}
+	}
+	if r.err != nil && !errors.Is(r.err, context.Canceled) {
+		r.text = strings.TrimSpace(r.text + " " + r.err.Error())
+	}
+	if r.text == "" {
+		r.text = "готово"
+		if op := t.progress.Operation(); op.ID != "" {
+			r.text = "completed · " + op.ID
+		}
+	}
+	mark := map[tone]string{success: "✓", failure: "× Ошибка", warning: "!", accent: "…"}[r.kind]
+	u.note(r.kind, mark+" "+label+" · "+r.text)
+	for len(u.waits) > 0 && (len(u.jobs) == 0 || u.jobs[0].id > u.waits[0]) {
+		u.note(accent, fmt.Sprintf("wait · задачи до #%d завершены", u.waits[0]))
+		u.waits = u.waits[1:]
+	}
+	if len(u.jobs) == 0 {
+		switch u.barrier {
+		case "sync":
+			u.barrier = ""
+			u.note(accent, "sync · все задачи завершены")
+		case "wait", "cancel":
+			u.revoke()
+		case "logout":
+			u.barrier = ""
+		}
+	}
+}
+func (u *terminal) revoke() {
+	u.barrier = ""
+	if u.token != "" {
+		u.barrier = "logout"
+		u.start("logout", nil)
+	}
+	u.token = ""
+	u.user = ""
+}

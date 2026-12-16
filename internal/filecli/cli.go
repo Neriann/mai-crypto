@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"coursework/internal/fileclient"
+	"golang.org/x/term"
 )
 
 const (
@@ -53,6 +54,7 @@ var help = fmt.Sprintf(`
 `, MAX_THREADS)
 
 type console struct {
+	tty    *os.File
 	input  *bufio.Scanner
 	output io.Writer
 	mu     sync.Mutex
@@ -61,8 +63,11 @@ type console struct {
 	tasks  []<-chan struct{}
 }
 
-func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Writer) error {
+func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Writer) error {
 	c := &console{input: bufio.NewScanner(in), output: out, slots: make(chan struct{}, MAX_THREADS)}
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		c.tty = f
+	}
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer func() { cancelSession() }()
 	defer c.jobs.Wait()
@@ -288,14 +293,26 @@ func (c *console) read(labels ...string) ([]string, bool) {
 	values := make([]string, 0, len(labels))
 	for _, label := range labels {
 		c.print("%s:\n", label)
-		if !c.input.Scan() {
-			return nil, false
+		var value string
+		if c.tty != nil && (label == "Пароль" || label == "Ключ в hex") {
+			raw, err := secretLine(c.tty)
+			if err != nil {
+				c.print("Ошибка безопасного ввода.\n")
+				return nil, false
+			}
+			value = string(raw)
+			clear(raw)
+		} else {
+			if !c.input.Scan() {
+				return nil, false
+			}
+			value = c.input.Text()
 		}
-		if strings.TrimSpace(c.input.Text()) == "back" {
+		if strings.TrimSpace(value) == "back" {
 			c.print("Команда отменена. Введите команду или help.\n")
 			return nil, true
 		}
-		values = append(values, c.input.Text())
+		values = append(values, value)
 	}
 	return values, true
 }
