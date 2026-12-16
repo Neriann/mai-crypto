@@ -31,6 +31,7 @@ func New(store *filestore.Store) http.Handler {
 	mux.HandleFunc("GET "+fileapi.Files, s.withLogin(s.list))
 	mux.HandleFunc("PUT "+fileapi.Files+"/{name}", s.withLogin(s.save))
 	mux.HandleFunc("GET "+fileapi.Files+"/{name}", s.withLogin(s.download))
+	mux.HandleFunc("HEAD "+fileapi.Files+"/{name}", s.withLogin(s.stat))
 	mux.HandleFunc("DELETE "+fileapi.Files+"/{name}", s.withLogin(s.delete))
 	return mux
 }
@@ -70,6 +71,16 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
 	w.WriteHeader(http.StatusCreated)
 }
 
+func (s *Server) stat(w http.ResponseWriter, r *http.Request, login string) {
+	file, err := s.store.OpenFile(login, r.PathValue("name"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	file.Close()
+	w.WriteHeader(http.StatusOK)
+}
+
 func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) {
 	file, err := s.store.OpenFile(login, r.PathValue("name"))
 	if err != nil {
@@ -78,7 +89,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if _, err := io.CopyBuffer(w, file, make([]byte, 64*1024)); err != nil { panic(http.ErrAbortHandler) }
+	if _, err := io.CopyBuffer(w, file, make([]byte, 64*1024)); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (s *Server) delete(w http.ResponseWriter, r *http.Request, login string) {

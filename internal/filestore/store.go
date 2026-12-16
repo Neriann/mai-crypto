@@ -1,8 +1,8 @@
 package filestore
 
 import (
-	"crypto/rand"
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -18,7 +18,7 @@ var (
 	ErrName     = errors.New("invalid login or file name")
 	ErrConflict = errors.New("already exists")
 	ErrNotFound = errors.New("file not found")
-	ErrEmpty = errors.New("empty file body")
+	ErrEmpty    = errors.New("empty file body")
 )
 
 var (
@@ -70,14 +70,18 @@ func (s *Store) Account(login string) ([]byte, error) {
 }
 
 func (s *Store) Save(login, name string, data []byte) error {
-    return s.SaveReader(login, name, bytes.NewReader(data))
+	return s.SaveReader(login, name, bytes.NewReader(data))
 }
 
 func (s *Store) SaveReader(login, name string, data io.Reader) error {
-    if !ValidLogin(login) || !ValidName(name) { return ErrName }
-    dir := path.Join("files", login)
-    if err := s.root.MkdirAll(dir, 0700); err != nil { return err }
-    return s.createReader(dir, name, data)
+	if !ValidLogin(login) || !ValidName(name) {
+		return ErrName
+	}
+	dir := path.Join("files", login)
+	if err := s.root.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return s.createReader(dir, name, data)
 }
 
 func (s *Store) create(dir, name string, data []byte) error {
@@ -85,6 +89,12 @@ func (s *Store) create(dir, name string, data []byte) error {
 }
 
 func (s *Store) createReader(dir, name string, data io.Reader) error {
+	// Fail before copying a large body. Link below repeats the check atomically.
+	if _, err := s.root.Lstat(path.Join(dir, name)); err == nil {
+		return ErrConflict
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	random := make([]byte, 16)
 	rand.Read(random)
 	temp := path.Join(dir, ".tmp-"+hex.EncodeToString(random))
@@ -94,7 +104,9 @@ func (s *Store) createReader(dir, name string, data io.Reader) error {
 	}
 	defer s.root.Remove(temp)
 	n, writeErr := io.CopyBuffer(out, data, make([]byte, 64*1024))
-	if writeErr == nil && n == 0 { writeErr = ErrEmpty }
+	if writeErr == nil && n == 0 {
+		writeErr = ErrEmpty
+	}
 	closeErr := out.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err

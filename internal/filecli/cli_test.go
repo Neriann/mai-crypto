@@ -58,7 +58,7 @@ func TestConsole(t *testing.T) {
 	for _, expected := range []string{
 		"Неизвестная команда", "Сначала выполните login", "register: готово", "login: готово",
 		"Введите ключ", "upload: готово", "/files/alice/the file", "wrong key/algorithm",
-		"download: готово", "file exists", "delete: готово", "Файлов пока нет",
+		"download: готово", "file already exists", "delete: готово", "Файлов пока нет",
 	} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("missing %q in output:\n%s", expected, &output)
@@ -119,6 +119,8 @@ func TestConsoleWaitAllowsConcurrentCommands(t *testing.T) {
 		switch {
 		case r.URL.Path == "/v1/login":
 			w.Write([]byte(`{"token":"test-token"}`))
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPut:
 			close(uploadStarted)
 			<-finishUpload

@@ -93,3 +93,43 @@ func TestRejectUnsafeNames(t *testing.T) {
 		t.Errorf("List: %v", err)
 	}
 }
+
+func TestSaveReaderConflictBeforeAndDuringCopy(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Save("alice", "existing", []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	err = store.SaveReader("alice", "existing", readerFunc(func(p []byte) (int, error) {
+		t.Fatal("read body despite existing file")
+		return 0, io.EOF
+	}))
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("want conflict, got %v", err)
+	}
+	err = store.SaveReader("alice", "racing", readerFunc(func(p []byte) (int, error) {
+		if err := store.Save("alice", "racing", []byte("winner")); err != nil {
+			t.Fatal(err)
+		}
+		return copy(p, "loser"), io.EOF
+	}))
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("want conflict at publication, got %v", err)
+	}
+	file, err := store.OpenFile("alice", "racing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err != nil || string(data) != "winner" {
+		t.Fatalf("overwrote concurrent file: %q, %v", data, err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

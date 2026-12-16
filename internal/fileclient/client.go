@@ -95,11 +95,30 @@ func (c *Client) Upload(ctx context.Context, token, name, algorithm string, key,
 	if err != nil {
 		return err
 	}
+	if err := c.checkUpload(ctx, token, route); err != nil {
+		return err
+	}
 	envelope, err := filecrypt.Seal(algorithm, key, plaintext)
 	if err != nil {
 		return err
 	}
+	if err := c.checkUpload(ctx, token, route); err != nil {
+		return err
+	}
 	_, err = c.request(ctx, http.MethodPut, route, token, "application/octet-stream", envelope, http.StatusCreated)
+	return err
+}
+
+// Checks are advisory; the server's atomic publication resolves concurrent uploads.
+func (c *Client) checkUpload(ctx context.Context, token, route string) error {
+	_, err := c.request(ctx, http.MethodHead, route, token, "", nil, http.StatusOK)
+	if err == nil {
+		return &ResponseError{Status: http.StatusConflict, Message: "already exists"}
+	}
+	var response *ResponseError
+	if errors.As(err, &response) && response.Status == http.StatusNotFound {
+		return nil
+	}
 	return err
 }
 
