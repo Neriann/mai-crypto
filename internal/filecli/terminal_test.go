@@ -1,0 +1,247 @@
+package filecli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"coursework/internal/fileclient"
+	"github.com/gdamore/tcell/v2"
+)
+
+func testTerminal(t *testing.T, addr string) (*terminal, tcell.SimulationScreen) {
+	t.Helper()
+	t.Setenv("MAI_STATE", t.TempDir()+"/client")
+	c, e := fileclient.New(addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if e = screen.Init(); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(screen.Fini)
+	return newUI(t.Context(), c), screen
+}
+func press(u *terminal, k tcell.Key) { u.key(tcell.NewEventKey(k, 0, 0)) }
+func typeText(u *terminal, text string) {
+	for _, r := range text {
+		if r == '\n' {
+			press(u, tcell.KeyEnter)
+		} else {
+			u.key(tcell.NewEventKey(tcell.KeyRune, r, 0))
+		}
+	}
+}
+func display(s tcell.Screen) string {
+	var text strings.Builder
+	w, h := s.Size()
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, _, _, _ := s.GetContent(x, y)
+			text.WriteRune(r)
+		}
+		text.WriteByte('\n')
+	}
+	return text.String()
+}
+func TestTerminalEditorAndSecrets(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	typeText(u, "logi")
+	press(u, tcell.KeyTab)
+	if string(u.input) != "login" {
+		t.Fatal(string(u.input))
+	}
+	typeText(u, "\nbad login\n")
+	if u.field() != "Логин" || u.hint == "" {
+		t.Fatal(u.field())
+	}
+	typeText(u, "alice\nshort\nHideMe123")
+	u.draw(s, time.Now())
+	if !u.secret() || !strings.Contains(display(s), "•••") || strings.Contains(display(s), "HideMe") || len(u.values) != 1 {
+		t.Fatal(display(s))
+	}
+	press(u, tcell.KeyEsc)
+	press(u, tcell.KeyUp)
+	if string(u.input) != "login" {
+		t.Fatal("history leaked form values")
+	}
+	press(u, tcell.KeyDown)
+	u.token = "test"
+	typeText(u, "download\nreport\n"+t.TempDir()+"/new\nunknown\nmagenta\nzzzz\n0123456789")
+	if !u.secret() || len(u.values) != 3 || u.hint == "" {
+		t.Fatal("field correction lost values")
+	}
+	u.draw(s, time.Now())
+	if strings.Contains(display(s), "0123456789") {
+		t.Fatal("key visible")
+	}
+	press(u, tcell.KeyCtrlU)
+	typeText(u, "back\n")
+	if u.form != "" || len(u.history) != 2 || strings.Contains(fmt.Sprint(u.log), "HideMe") {
+		t.Fatal("form retained")
+	}
+	typeText(u, "help\n")
+	s.SetSize(42, 12)
+	u.draw(s, time.Now())
+	if !strings.Contains(display(s), "Файловый клиент") {
+		t.Fatal(display(s))
+	}
+	press(u, tcell.KeyPgDn)
+	u.draw(s, time.Now())
+	if u.scroll == 0 {
+		t.Fatal("help not scrollable")
+	}
+}
+func TestTerminalResizeAndProgress(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	u.mono = true
+	typeText(u, "список界")
+	press(u, tcell.KeyLeft)
+	name := strings.Repeat("файл-", 70) + "конец"
+	u.note(failure, "× #1 download "+name+" ошибка")
+	u.jobs = []*task{{id: 1, command: "download", name: name}}
+	for _, size := range [][2]int{{95, 24}, {28, 9}, {4, 3}, {1, 1}, {120, 30}} {
+		s.SetSize(size[0], size[1])
+		u.draw(s, time.Now())
+		x, y, show := s.GetCursor()
+		if !show || x >= size[0] || y != size[1]-1 || string(u.input) != "список界" || u.cursor != 6 {
+			t.Fatal(x, y, show)
+		}
+		if size[0] >= 95 && !strings.Contains(display(s), "конец") {
+			t.Fatal(display(s))
+		}
+	}
+	now := time.Now()
+	v := fileclient.Snapshot{Stage: fileclient.Receive, Started: now.Add(-2 * time.Second), Bytes: 4096, Total: -1}
+	m := meter(v, now, 88)
+	if strings.ContainsAny(m, "%≈") || !strings.Contains(m, "КиБ/с") {
+		t.Fatal(m)
+	}
+	v.Total = 8192
+	m = meter(v, now, 88)
+	if !strings.Contains(m, "50%") || !strings.Contains(m, "≈") {
+		t.Fatal(m)
+	}
+	v.Stage = fileclient.Confirm
+	if strings.Contains(meter(v, now, 88), "completed") {
+		t.Fatal("premature success")
+	}
+}
+func nextResult(t *testing.T, u *terminal) {
+	t.Helper()
+	select {
+	case r := <-u.results:
+		u.finish(r)
+	case <-time.After(4 * time.Second):
+		t.Fatal("task timeout")
+	}
+}
+func TestTerminalTransfers(t *testing.T) {
+	arrived := make(chan string, 4)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "HEAD":
+			w.WriteHeader(404)
+		case "PUT":
+			n, _ := io.Copy(io.Discard, r.Body)
+			arrived <- r.URL.Path
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+			}
+			w.WriteHeader(201)
+			fmt.Fprintf(w, `{"operation_id":%q,"name":%q,"sha256":%q,"size":%d,"status":"completed"}`, r.Header.Get("Operation-ID"), strings.TrimPrefix(r.URL.Path, "/v1/files/"), r.Header.Get("Content-SHA256"), n)
+		case "POST":
+			if r.URL.Path == "/v1/logout" {
+				w.WriteHeader(204)
+				return
+			}
+			fmt.Fprintf(w, `{"operation_id":%q,"status":"cancelled"}`, strings.Split(r.URL.Path, "/")[3])
+		default:
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	u, s := testTerminal(t, server.URL)
+	u.token = "token"
+	u.user = "alice"
+	src := t.TempDir() + "/input"
+	if e := os.WriteFile(src, bytes.Repeat([]byte{1}, 2048), 0600); e != nil {
+		t.Fatal(e)
+	}
+	for i := range 4 {
+		typeText(u, fmt.Sprintf("upload\nf%d\n%s\nmagenta\n000102030405060708090a0b0c0d0e0f\n", i, src))
+	}
+	for range 4 {
+		select {
+		case <-arrived:
+		case <-time.After(4 * time.Second):
+			t.Fatal("not concurrent")
+		}
+	}
+	typeText(u, "list\nwait\nsync\nhepl")
+	press(u, tcell.KeyLeft)
+	u.draw(s, time.Now())
+	if len(u.jobs) != 4 || strings.Count(display(s), "Ожидание подтверждения") != 4 || u.barrier != "sync" {
+		t.Fatal(display(s))
+	}
+	press(u, tcell.KeyEnter)
+	if string(u.input) != "hepl" || u.cursor != 3 {
+		t.Fatal("sync lost input")
+	}
+	press(u, tcell.KeyEsc)
+	press(u, tcell.KeyCtrlU)
+	typeText(u, "logout\nback\ncancel\n#1\n")
+	nextResult(t, u)
+	if !strings.Contains(fmt.Sprint(u.log), "cancelled") || len(u.waits) != 1 {
+		t.Fatal(u.log)
+	}
+	typeText(u, "sync\nlist")
+	press(u, tcell.KeyLeft)
+	close(release)
+	for range 3 {
+		nextResult(t, u)
+		u.draw(s, time.Now())
+	}
+	if len(u.jobs) > 0 || len(u.waits) > 0 || u.barrier != "" || u.cursor != 3 || string(u.input) != "list" {
+		t.Fatal(display(s))
+	}
+	if strings.Count(fmt.Sprint(u.log), "completed") != 3 || strings.Contains(display(s), "ЗАДАЧИ") {
+		t.Fatal(display(s))
+	}
+	press(u, tcell.KeyCtrlU)
+	typeText(u, "logout\n")
+	nextResult(t, u)
+	if u.token != "" || u.user != "" {
+		t.Fatal("session retained")
+	}
+}
+func TestTextFallbackAndSignal(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	var out bytes.Buffer
+	if e := Run(t.Context(), u.client, strings.NewReader("help\nexit\n"), &out); e != nil || strings.Contains(out.String(), "\x1b") || !strings.Contains(out.String(), "Файловый клиент") {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if e := loop(ctx, u.client, s, true); e != nil {
+		t.Fatal(e)
+	}
+}

@@ -278,3 +278,25 @@ func TestMigratedLoginAndRefresh(t *testing.T) {
 		t.Fatal(count, err)
 	}
 }
+
+func TestDownloadLength(t *testing.T) {
+	_, _, s, _ := setup(t)
+	if err := s.SaveAccount("u", make([]byte, 48)); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := s.Issue("u", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{7}, 65537)
+	if err = s.Save("u", "example", data); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/v1/files/example", nil)
+	req.Header.Set("Authorization", "Bearer "+pair.Token)
+	rec := httptest.NewRecorder()
+	New(s).ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Result().ContentLength != int64(len(data)) || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatal(rec.Code, rec.Header())
+	}
+}
