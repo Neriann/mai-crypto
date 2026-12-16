@@ -2,7 +2,9 @@ package filestore
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -10,6 +12,8 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sync"
+	"sync/atomic"
 
 	"coursework/internal/fileapi"
 )
@@ -33,7 +37,15 @@ func ValidName(name string) bool {
 }
 
 type Store struct {
-	root *os.Root
+	closed atomic.Bool
+	root   *os.Root
+	db     *sql.DB
+	lock   *os.File
+	box    cipher.AEAD
+	mu     sync.Mutex
+	active map[string]map[string]struct{}
+	stop   chan struct{}
+	wg     sync.WaitGroup
 }
 
 func Open(directory string) (*Store, error) {
@@ -50,23 +62,12 @@ func Open(directory string) (*Store, error) {
 			return nil, err
 		}
 	}
-	return &Store{root: root}, nil
-}
-
-func (s *Store) Close() error { return s.root.Close() }
-
-func (s *Store) SaveAccount(login string, data []byte) error {
-	if !ValidLogin(login) {
-		return ErrName
+	s := &Store{root: root, active: make(map[string]map[string]struct{}), stop: make(chan struct{})}
+	if err := s.init(directory); err != nil {
+		s.Close()
+		return nil, err
 	}
-	return s.create("accounts", login, data)
-}
-
-func (s *Store) Account(login string) ([]byte, error) {
-	if !ValidLogin(login) {
-		return nil, ErrName
-	}
-	return s.root.ReadFile(path.Join("accounts", login))
+	return s, nil
 }
 
 func (s *Store) Save(login, name string, data []byte) error {
@@ -82,10 +83,6 @@ func (s *Store) SaveReader(login, name string, data io.Reader) error {
 		return err
 	}
 	return s.createReader(dir, name, data)
-}
-
-func (s *Store) create(dir, name string, data []byte) error {
-	return s.createReader(dir, name, bytes.NewReader(data))
 }
 
 func (s *Store) createReader(dir, name string, data io.Reader) error {
@@ -158,6 +155,11 @@ func (s *Store) OpenFile(login, name string) (io.ReadCloser, error) {
 func (s *Store) Delete(login, name string) error {
 	if !ValidLogin(login) || !ValidName(name) {
 		return ErrName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.reconcileName(login, name); err != nil {
+		return err
 	}
 	return missing(s.root.Remove(path.Join("files", login, name)))
 }

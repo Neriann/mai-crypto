@@ -50,6 +50,13 @@ func TestConcurrentCreate(t *testing.T) {
 			if success != 1 {
 				t.Fatalf("successful writes: %d", success)
 			}
+			if tt.name == "account" {
+				record, err := store.Account("same")
+				if err != nil || len(record) != 1 || record[0] >= workers {
+					t.Fatal(record, err)
+				}
+				return
+			}
 			entries, err := os.ReadDir(filepath.Join(root, tt.directory))
 			if err != nil || len(entries) != 1 || entries[0].Name() != "same" {
 				t.Errorf("entries after concurrent writes: %v, %v", entries, err)

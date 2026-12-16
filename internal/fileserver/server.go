@@ -1,25 +1,21 @@
 package fileserver
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"sync"
 
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
 )
 
 type Server struct {
-	store    *filestore.Store
-	mu       sync.Mutex
-	sessions map[[sha256.Size]byte]session
+	store *filestore.Store
 }
 
 func New(store *filestore.Store) http.Handler {
-	s := &Server{store: store, sessions: make(map[[sha256.Size]byte]session)}
+	s := &Server{store: store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+fileapi.Register, func(w http.ResponseWriter, r *http.Request) {
 		s.credentials(w, r, true)
@@ -27,7 +23,11 @@ func New(store *filestore.Store) http.Handler {
 	mux.HandleFunc("POST "+fileapi.Login, func(w http.ResponseWriter, r *http.Request) {
 		s.credentials(w, r, false)
 	})
-	mux.HandleFunc("POST "+fileapi.Logout, s.withLogin(s.logout))
+	mux.HandleFunc("POST "+fileapi.Logout, s.logout)
+	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, "", bearer(r)) })
+	mux.HandleFunc("GET "+fileapi.Operations, s.withLogin(s.operations))
+	mux.HandleFunc("GET "+fileapi.Operations+"/{id}", s.withLogin(s.operations))
+	mux.HandleFunc("POST "+fileapi.Operations+"/{id}/cancel", s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Files, s.withLogin(s.list))
 	mux.HandleFunc("PUT "+fileapi.Files+"/{name}", s.withLogin(s.save))
 	mux.HandleFunc("GET "+fileapi.Files+"/{name}", s.withLogin(s.download))
@@ -64,13 +64,27 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
 		storeError(w, filestore.ErrName)
 		return
 	}
-	if err := s.store.SaveReader(login, name, r.Body); err != nil {
+	o, err := s.store.Upload(login, r.Header.Get("Operation-ID"), name, r.Header.Get("Content-SHA256"), r.Body)
+	if err != nil {
 		storeError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
+	writeJSON(w, 201, o)
 }
-
+func (s *Server) operations(w http.ResponseWriter, r *http.Request, user string) {
+	var v any
+	var err error
+	if id := r.PathValue("id"); id != "" {
+		v, err = s.store.Operation(user, id, r.Method == "POST")
+	} else {
+		v, err = s.store.Operations(user)
+	}
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
+}
 func (s *Server) stat(w http.ResponseWriter, r *http.Request, login string) {
 	file, err := s.store.OpenFile(login, r.PathValue("name"))
 	if err != nil {

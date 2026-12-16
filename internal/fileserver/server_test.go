@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"coursework/internal/fileclient"
 	"coursework/internal/filecrypt"
@@ -169,7 +168,9 @@ func TestPersistenceAndHTTPValidation(t *testing.T) {
 	defer restarted.Close()
 	secondClient := connect(t, restarted)
 	_, err := secondClient.List(t.Context(), token)
-	status(t, err, http.StatusUnauthorized)
+	if err != nil {
+		t.Fatal(err)
+	}
 	data, err := secondClient.Download(t.Context(), login(t, secondClient, "alice"), "empty", "magenta", key)
 	if err != nil || len(data) != 0 {
 		t.Fatalf("empty file after restart: %x, %v", data, err)
@@ -204,17 +205,6 @@ func TestPersistenceAndHTTPValidation(t *testing.T) {
 				t.Fatalf("status = %d; want %d", resp.StatusCode, tt.status)
 			}
 		})
-	}
-}
-
-func TestExpiredSession(t *testing.T) {
-	raw := make([]byte, 32)
-	digest := sha256.Sum256(raw)
-	s := &Server{sessions: map[[32]byte]session{digest: {login: "alice", expires: time.Now().Add(-time.Second)}}}
-	req := httptest.NewRequest(http.MethodGet, "/v1/files", nil)
-	req.Header.Set("Authorization", "Bearer "+hex.EncodeToString(raw))
-	if _, ok := s.login(req); ok || len(s.sessions) != 0 {
-		t.Fatal("expired session survived")
 	}
 }
 

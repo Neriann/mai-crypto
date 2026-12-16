@@ -27,7 +27,7 @@ func main() {
 	server := &http.Server{
 		Addr: *address, Handler: fileserver.New(store),
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
-		// No total body deadline: large transfers may take arbitrarily long.
+		ReadTimeout: 30 * time.Minute, WriteTimeout: 31 * time.Minute,
 	}
 	log.Printf("listening on %s", *address)
 	if *cert != "" {
