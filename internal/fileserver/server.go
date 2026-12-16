@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"coursework/internal/fileapi"
-	"coursework/internal/filecrypt"
 	"coursework/internal/filestore"
 )
 
@@ -63,17 +62,7 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
 		storeError(w, filestore.ErrName)
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, filecrypt.MaxEnvelope))
-	var limit *http.MaxBytesError
-	switch {
-	case errors.As(err, &limit):
-		fail(w, http.StatusRequestEntityTooLarge, "file exceeds size limit")
-		return
-	case err != nil || len(data) == 0:
-		fail(w, http.StatusBadRequest, "invalid file body")
-		return
-	}
-	if err := s.store.Save(login, name, data); err != nil {
+	if err := s.store.SaveReader(login, name, r.Body); err != nil {
 		storeError(w, err)
 		return
 	}
@@ -88,7 +77,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	io.Copy(w, file)
+	if _, err := io.CopyBuffer(w, file, make([]byte, 64*1024)); err != nil { panic(http.ErrAbortHandler) }
 }
 
 func (s *Server) delete(w http.ResponseWriter, r *http.Request, login string) {
@@ -101,7 +90,7 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request, login string) {
 
 func storeError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, filestore.ErrName):
+	case errors.Is(err, filestore.ErrName), errors.Is(err, filestore.ErrEmpty):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, filestore.ErrConflict):
 		fail(w, http.StatusConflict, err.Error())

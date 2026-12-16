@@ -188,7 +188,6 @@ func TestPersistenceAndHTTPValidation(t *testing.T) {
 		{"GET", "/v1/files/%2fetc", "", 400},
 		{"DELETE", "/v1/files/%2e%2e%5caccounts", "", 400},
 		{"PUT", "/v1/files/blank", "", 400},
-		{"PUT", "/v1/files/large", strings.Repeat("x", filecrypt.MaxEnvelope+1), 413},
 	} {
 		t.Run(tt.method+tt.route, func(t *testing.T) {
 			req, err := http.NewRequestWithContext(t.Context(), tt.method, server.URL+tt.route, strings.NewReader(tt.body))

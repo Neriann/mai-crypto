@@ -26,8 +26,8 @@ func main() {
 	defer store.Close()
 	server := &http.Server{
 		Addr: *address, Handler: fileserver.New(store),
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
+		// No total body deadline: large transfers may take arbitrarily long.
 	}
 	log.Printf("listening on %s", *address)
 	if *cert != "" {
