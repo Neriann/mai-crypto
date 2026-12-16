@@ -76,4 +76,3 @@ func (p *Progress) Operation() fileapi.Operation {
 	}
 	return fileapi.Operation{}
 }
-func (c *Client) Address() string { return c.base }

@@ -146,7 +146,7 @@ func (u *terminal) prompt() (string, string) {
 		if u.hint != "" {
 			return "Команда", "! " + u.hint
 		}
-		return "Команда", "Tab дополнить · ↑ ↓ история · PgUp журнал · help справка"
+		return "Команда", "Tab дополнить · ↑ ↓ история · PgUp журнал · help справка · back назад"
 	}
 	tip := "Esc назад"
 	switch u.field() {
@@ -186,11 +186,7 @@ func (u *terminal) draw(screen tcell.Screen, now time.Time) {
 		state = "вход…"
 	}
 	state = clip(state, max(4, w/3))
-	brand := "MAI  /  "
-	if w < 45 {
-		brand = ""
-	}
-	left := clip(brand+u.client.Address(), w-width(state)-1)
+	left := clip("Secure File Storage", w-width(state)-1)
 	c.put(0, left+strings.Repeat(" ", max(1, w-width(left)-width(state)))+state, u.style(accent))
 	label, tip := u.prompt()
 	if h >= 3 {
@@ -253,6 +249,9 @@ func (u *terminal) draw(screen tcell.Screen, now time.Time) {
 			top++
 		}
 		count := end - top
+		if len(u.log) == 1 && len(history) > count {
+			history = startCommands(w, count)
+		}
 		if u.scroll < 0 {
 			u.scroll = max(0, len(history)-u.lastEntry-count)
 		}
@@ -299,4 +298,25 @@ func (u *terminal) lines(w int) []message {
 		u.wrapped = append(u.wrapped, message{entry.style, entry.text[start:]})
 	}
 	return u.wrapped
+}
+
+// Keep command names intact when the full help would overflow the screen.
+func startCommands(w, rows int) []message {
+	var lines []message
+	line := ""
+	for _, cmd := range commands {
+		if line != "" && len(line)+2+len(cmd) > w {
+			lines = append(lines, message{normal, line})
+			line = ""
+		}
+		if line != "" {
+			line += "  "
+		}
+		line += cmd
+	}
+	lines = append(lines, message{normal, line})
+	if len(lines) < rows {
+		lines = append([]message{{accent, clip("Команды · help для подробностей", w)}}, lines...)
+	}
+	return lines
 }

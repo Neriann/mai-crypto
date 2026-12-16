@@ -297,21 +297,21 @@ func (u *terminal) keyHint() string {
 	return "MacGuffin · 32 hex-цифры"
 }
 
-const terminalHelp = `Файловый клиент  ·  PgUp / PgDn для прокрутки
+const terminalHelp = `
 СЕАНС
-  register   Создать аккаунт      login      Войти
-  logout     Выйти из аккаунта    exit       Дождаться задач и закрыть
+  register   Создать аккаунт
+  login      Войти
+  logout     Выйти из аккаунта
+  exit       Дождаться задач и закрыть
 ФАЙЛЫ
   upload     Зашифровать и отправить файл
   download   Скачать и расшифровать в новый файл
-  list       Список файлов        delete     Удалить файл
+  list       Список файлов
+  delete     Удалить файл
 ЗАДАЧИ
   operations История и локальные ID
-  status     Проверить ID         resume     Повторить отправку по ID
-  cancel     Остановить #задачу или отменить загрузку по ID
-  wait       Уведомить в фоне     sync       Дождаться в этом окне
-ВВОД
-  Tab дополнить · ↑ ↓ история · Ctrl+U очистить · back / Esc назад
-ПРИМЕРЫ  ·  после каждого шага нажимайте Enter
-  upload → отчёт.bin → ./отчёт.pdf → magenta → ключ в hex
-  cancel → #3      status → ID из operations`
+  status     Проверить ID
+  resume     Повторить отправку по ID
+  cancel     Остановить задачу или отменить загрузку по ID
+  wait       Уведомить в фоне
+  sync       Дождаться в этом окне`

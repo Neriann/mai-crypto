@@ -91,7 +91,7 @@ func TestTerminalEditorAndSecrets(t *testing.T) {
 	typeText(u, "help\n")
 	s.SetSize(42, 12)
 	u.draw(s, time.Now())
-	if !strings.Contains(display(s), "Файловый клиент") {
+	if !strings.Contains(display(s), "СЕАНС") {
 		t.Fatal(display(s))
 	}
 	press(u, tcell.KeyPgDn)
@@ -243,5 +243,26 @@ func TestTextFallbackAndSignal(t *testing.T) {
 	cancel()
 	if e := loop(ctx, u.client, s, true); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestStartupCommands(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	for _, size := range [][2]int{{80, 24}, {28, 10}, {42, 12}, {100, 30}} {
+		s.SetSize(size[0], size[1])
+		u.draw(s, time.Now())
+		text := display(s)
+		header, _, _ := strings.Cut(text, "\n")
+		if !strings.Contains(header, "Secure File Storage") || !strings.Contains(header, "гость") || strings.Contains(header, "http") {
+			t.Fatal(header)
+		}
+		for _, cmd := range commands {
+			if !strings.Contains(text, cmd) {
+				t.Fatalf("missing %s at %v:\n%s", cmd, size, text)
+			}
+		}
+		if size[0] >= 80 && !strings.Contains(text, "Зашифровать") {
+			t.Fatal("missing full help")
+		}
 	}
 }

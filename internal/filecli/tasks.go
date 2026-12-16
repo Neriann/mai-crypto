@@ -74,8 +74,7 @@ type terminal struct {
 
 func newUI(ctx context.Context, c *fileclient.Client) *terminal {
 	u := &terminal{ctx: ctx, client: c, results: make(chan outcome, MAX_THREADS+2)}
-	u.note(accent, "Файловый клиент")
-	u.note(normal, "login      Войти в аккаунт\nregister   Создать аккаунт\nhelp       Команды и примеры")
+	u.note(normal, terminalHelp)
 	return u
 }
 func (u *terminal) note(style tone, text string) {
