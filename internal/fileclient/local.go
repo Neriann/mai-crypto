@@ -2,46 +2,13 @@ package fileclient
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 
 	"coursework/internal/filecrypt"
 )
-
-// Use the same validated origin and transport, but no whole-transfer deadline.
-// The caller can cancel using ctx.
-func (c *Client) fileRequest(ctx context.Context, method, route, token string, body io.Reader, status int) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.base+route, body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
-	}
-	client := *c.http
-	client.Timeout = 0
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != status {
-		defer resp.Body.Close()
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		var message struct {
-			Message string `json:"error"`
-		}
-		if json.Unmarshal(data, &message) != nil || message.Message == "" {
-			message.Message = resp.Status
-		}
-		return nil, &ResponseError{Status: resp.StatusCode, Message: message.Message}
-	}
-	return resp, nil
-}
 
 type contextReader struct {
 	ctx    context.Context
@@ -80,32 +47,12 @@ func (c *Client) UploadFile(ctx context.Context, token, name, algorithm string, 
 	if err := c.checkUpload(ctx, token, route); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp("", ".upload-encrypted-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	if err := filecrypt.SealStream(algorithm, key, contextReader{ctx, in}, tmp); err != nil {
-		return err
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	// SectionReader prevents the HTTP transport from closing the owned file.
-	stat, err := tmp.Stat()
-	if err != nil {
-		return err
-	}
-	if err := c.checkUpload(ctx, token, route); err != nil {
-		return err
-	}
-	resp, err := c.fileRequest(ctx, http.MethodPut, route, token, io.NewSectionReader(tmp, 0, stat.Size()), http.StatusCreated)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	return nil
+	return c.prepare(ctx, token, name, func(w io.Writer) error {
+		if err := filecrypt.SealStream(algorithm, key, contextReader{ctx, in}, w); err != nil {
+			return err
+		}
+		return c.checkUpload(ctx, token, route)
+	})
 }
 
 func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string, key []byte, destination string) error {
@@ -116,41 +63,48 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 	if err := checkDestination(destination); err != nil {
 		return err
 	}
-	out, err := os.CreateTemp(filepath.Dir(destination), ".download-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(out.Name())
-	defer out.Close()
-	resp, err := c.fileRequest(ctx, http.MethodGet, route, token, nil, http.StatusOK)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	encrypted, err := os.CreateTemp("", ".download-encrypted-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(encrypted.Name())
-	defer encrypted.Close()
-	if _, err := io.CopyBuffer(encrypted, resp.Body, make([]byte, filecrypt.StreamBatch)); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := checkDestination(destination); err != nil {
-		return err
-	}
-	writeErr := filecrypt.OpenStream(algorithm, key, contextReadSeeker{contextReader{ctx, encrypted}, encrypted}, contextWriter{ctx, out})
-	closeErr := out.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return os.Link(out.Name(), destination)
+	return retry(ctx, func() error {
+		dir, release, err := c.workspace(destination)
+		if err != nil {
+			return err
+		}
+		defer release()
+		out, err := os.CreateTemp(dir, "plain-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(out.Name())
+		defer out.Close()
+		resp, err := c.send(ctx, http.MethodGet, route, token, "", nil, http.StatusOK, nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		encrypted, err := os.CreateTemp(dir, "cipher-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(encrypted.Name())
+		defer encrypted.Close()
+		if _, err := io.CopyBuffer(encrypted, resp.Body, make([]byte, filecrypt.StreamBatch)); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := checkDestination(destination); err != nil {
+			return err
+		}
+		writeErr := filecrypt.OpenStream(algorithm, key, contextReadSeeker{contextReader{ctx, encrypted}, encrypted}, contextWriter{ctx, out})
+		closeErr := out.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return os.Link(out.Name(), destination)
+	})
 }
 
 func checkDestination(destination string) error {

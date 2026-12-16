@@ -253,7 +253,7 @@ func TestConsoleLogoutCancelsRequestsAndAllowsLogin(t *testing.T) {
 	for range 4 {
 		await(started)
 	}
-	send("logout\nlist\nsync\nlogin\nalice\npassword12\nsync\nlist\nsync\nexit\n")
+	send("logout\ncancel\nlist\nsync\nlogin\nalice\npassword12\nsync\nlist\nsync\nexit\n")
 	for range 4 {
 		await(canceled)
 	}
@@ -305,7 +305,7 @@ func TestConsoleLogoutDuringLogin(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("login did not start")
 	}
-	io.WriteString(input, "logout\nsync\nlogin\nalice\npassword12\nsync\nexit\n")
+	io.WriteString(input, "logout\ncancel\nsync\nlogin\nalice\npassword12\nsync\nexit\n")
 	select {
 	case <-canceled:
 	case <-time.After(3 * time.Second):

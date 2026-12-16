@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"coursework/internal/fileapi"
@@ -18,8 +19,11 @@ import (
 )
 
 type Client struct {
-	base string
-	http *http.Client
+	mu       sync.Mutex
+	sessions map[string]*session
+	state    string
+	base     string
+	http     *http.Client
 }
 
 type ResponseError struct {
@@ -38,7 +42,11 @@ func New(address string) (*Client, error) {
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return nil, errors.New("server address must be an HTTP(S) origin")
 	}
-	return &Client{
+	state, err := initState()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{sessions: map[string]*session{}, state: state,
 		base: strings.TrimSuffix(base.String(), "/"),
 		http: &http.Client{
 			Timeout:       45 * time.Second,
@@ -64,10 +72,12 @@ func (c *Client) Login(ctx context.Context, login, password string) (string, err
 	if session.Token == "" {
 		return "", errors.New("server returned an empty token")
 	}
+	c.saveSession(login, session)
 	return session.Token, nil
 }
 
 func (c *Client) Logout(ctx context.Context, token string) error {
+	defer c.forget(token)
 	_, err := c.request(ctx, http.MethodPost, fileapi.Logout, token, "", nil, http.StatusNoContent)
 	return err
 }
@@ -105,8 +115,7 @@ func (c *Client) Upload(ctx context.Context, token, name, algorithm string, key,
 	if err := c.checkUpload(ctx, token, route); err != nil {
 		return err
 	}
-	_, err = c.request(ctx, http.MethodPut, route, token, "application/octet-stream", envelope, http.StatusCreated)
-	return err
+	return c.prepare(ctx, token, name, func(w io.Writer) error { _, err := w.Write(envelope); return err })
 }
 
 // Checks are advisory; the server's atomic publication resolves concurrent uploads.
@@ -151,30 +160,22 @@ func fileRoute(name string) (string, error) {
 }
 
 func (c *Client) request(ctx context.Context, method, route, token, contentType string, body []byte, status int) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, method, c.base+route, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	if token != "" {
-		request.Header.Set("Authorization", "Bearer "+token)
-	}
-	if contentType != "" {
-		request.Header.Set("Content-Type", contentType)
-	}
-	response, err := c.http.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != status {
-		data, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		var message fileapi.Error
-		if json.Unmarshal(data, &message) != nil || message.Message == "" {
-			message.Message = response.Status
+	var result []byte
+	run := func() error {
+		resp, err := c.send(ctx, method, route, token, contentType, func() io.Reader { return bytes.NewReader(body) }, status, nil)
+		if err != nil {
+			return err
 		}
-		return nil, &ResponseError{Status: response.StatusCode, Message: message.Message}
+		defer resp.Body.Close()
+		result, err = readBounded(resp.Body, filecrypt.MaxEnvelope)
+		return err
 	}
-	return readBounded(response.Body, filecrypt.MaxEnvelope)
+	if method == "GET" || method == "HEAD" || strings.HasSuffix(route, "/cancel") {
+		err := retry(ctx, run)
+		return result, err
+	}
+	err := run()
+	return result, err
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {

@@ -6,8 +6,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"time"
 
 	"coursework/internal/fileclient"
 )
@@ -23,7 +26,7 @@ var help = fmt.Sprintf(`
   УЧЁТНАЯ ЗАПИСЬ
     register    Создать учётную запись
     login       Войти в систему
-    logout      Выйти и отменить текущие запросы
+    logout      Выйти (cancel, wait или back)
 
   ФАЙЛЫ · требуется вход
     list        Показать файлы на сервере
@@ -32,6 +35,10 @@ var help = fmt.Sprintf(`
     delete      Удалить файл с сервера
 
   ФОНОВЫЕ ОПЕРАЦИИ
+    operations  История сервера и локальные ID
+    status      Проверить результат по ID
+    resume      Повторить загрузку сохранённого контейнера по ID
+    cancel      Запросить отмену загрузки по ID
     wait        Сообщить о завершении текущих задач в фоне
     sync        Дождаться задач перед следующей командой
 
@@ -76,11 +83,33 @@ func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Wr
 		case "exit":
 			return nil
 		case "logout":
+			cancelActive := false
+			if len(c.slots) > 0 {
+				values, ok := c.read("Есть активные задачи. cancel — отменить и выйти, wait — дождаться и выйти, back — остаться")
+				if !ok {
+					return c.input.Err()
+				}
+				if values == nil {
+					continue
+				}
+				switch strings.TrimSpace(values[0]) {
+				case "cancel":
+					cancelActive = true
+				case "wait":
+					if !c.block(ctx) {
+						continue
+					}
+				default:
+					c.print("Сеанс сохранён.\n")
+					continue
+				}
+			}
+			tasks := append([]<-chan struct{}(nil), c.tasks...)
 			previousToken, previousLogin := token, pendingLogin
 			token, pendingLogin = "", nil
 			cancelSession()
-			sessionCtx, cancelSession = context.WithCancel(ctx)
-			c.print("Локальный сеанс завершён, текущие запросы отменены.\n")
+			sessionCtx, cancelSession = newSession(ctx)
+			c.print("Локальный сеанс завершён.\n")
 			// Logout must work even when all four operation slots are occupied.
 			c.launch(command, func() error {
 				if previousLogin != nil {
@@ -89,7 +118,18 @@ func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Wr
 				if previousToken == "" {
 					return nil
 				}
-				return client.Logout(ctx, previousToken)
+				if cancelActive {
+					waitTasks(tasks)
+					for _, id := range client.Active(previousToken) {
+						c.cancelUpload(ctx, client, previousToken, id)
+					}
+				}
+				revoke, stop := context.WithTimeout(ctx, 10*time.Second)
+				defer stop()
+				if err := client.Logout(revoke, previousToken); err != nil {
+					return fmt.Errorf("отзыв сессии не подтверждён: %w", err)
+				}
+				return nil
 			})
 		case "wait":
 			tasks := append([]<-chan struct{}(nil), c.tasks...)
@@ -99,7 +139,9 @@ func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Wr
 				c.print("Операции, запущенные до wait, завершены.\n")
 			})
 		case "sync":
-			waitTasks(c.tasks)
+			if !c.block(ctx) {
+				continue
+			}
 			c.print("Все операции завершены.\n")
 		case "register", "login":
 			if command == "login" && pendingLogin != nil {
@@ -132,7 +174,7 @@ func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Wr
 			}) {
 				pendingLogin = result
 			}
-		case "list", "upload", "download", "delete":
+		case "list", "upload", "download", "delete", "operations", "status", "resume", "cancel":
 			if pendingLogin != nil {
 				c.print("Вход выполняется. Дождитесь результата или введите sync.\n")
 				continue
@@ -153,6 +195,46 @@ func Run(ctx context.Context, client *fileclient.Client, in io.Reader, out io.Wr
 
 func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, token, command string) bool {
 	switch command {
+	case "operations":
+		c.start(command, func() error {
+			ids, e := client.Local(token)
+			if e != nil {
+				return e
+			}
+			c.print("Локальные ID: %v\n", ids)
+			list, e := client.Operations(ctx, token)
+			if e != nil {
+				return e
+			}
+			for _, o := range list {
+				c.print("%s %s %s %d байт\n", o.ID, o.Status, o.Name, o.Size)
+			}
+			return nil
+		})
+	case "status", "resume", "cancel":
+		values, ok := c.read("operation_id")
+		if !ok {
+			return false
+		}
+		if values == nil {
+			return true
+		}
+		id := values[0]
+		if command == "cancel" {
+			c.launch(command, func() error { return c.cancelUpload(ctx, client, token, id) })
+			return true
+		}
+		c.start(command, func() error {
+			if command == "resume" {
+				return client.Resume(ctx, token, id)
+			}
+			o, err := client.Operation(ctx, token, id, false)
+			if err != nil {
+				return err
+			}
+			c.print("%s %s %s %d байт\n", id, o.Status, o.Name, o.Size)
+			return nil
+		})
 	case "list":
 		c.start(command, func() error {
 			files, err := client.List(ctx, token)
@@ -264,4 +346,37 @@ func (c *console) print(format string, args ...any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	fmt.Fprintf(c.output, format, args...)
+}
+
+func (c *console) cancelUpload(ctx context.Context, client *fileclient.Client, token, id string) error {
+	req, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	o, err := client.Operation(req, token, id, true)
+	if err != nil {
+		c.print("%s: результат отмены неизвестен, проверьте status после входа.\n", id)
+		return err
+	}
+	c.print("%s: %s\n", id, o.Status)
+	return nil
+}
+
+// Run cancels the previous scope on logout and the final one on return.
+func newSession(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+func (c *console) block(ctx context.Context) bool {
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
+	for _, done := range c.tasks {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false
+		case <-interrupt:
+			c.print("Ожидание прервано. Задачи продолжаются, для отмены используйте logout.\n")
+			return false
+		}
+	}
+	return true
 }
