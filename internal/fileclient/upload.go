@@ -152,6 +152,9 @@ func (c *Client) Active(token string) []string {
 	return list
 }
 func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation, probe bool) (err error) {
+	if p, _ := ctx.Value(progressKey{}).(*Progress); p != nil {
+		p.operation.Store(&o)
+	}
 	route, e := fileRoute(o.Name)
 	if e != nil {
 		return e
@@ -188,7 +191,7 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 				}
 			} else {
 				if remote.Status == fileapi.Cancelled {
-					return errors.New("cancelled")
+					return ErrCancelled
 				}
 				if remote.Name != o.Name || remote.Digest != o.Digest {
 					return filestore.ErrConflict
@@ -206,7 +209,9 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 				return e
 			}
 		}
-		resp, e := c.send(ctx, "PUT", route, token, "application/octet-stream", func() io.Reader { return io.NewSectionReader(f, 0, o.Size) }, 201, &o)
+		resp, e := c.send(ctx, "PUT", route, token, "application/octet-stream", func() io.Reader {
+			return &countedReader{io.NewSectionReader(f, 0, o.Size), startPhase(ctx, Send, o.Size)}
+		}, 201, &o)
 		if e == nil {
 			var result fileapi.Operation
 			e = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result)
@@ -224,3 +229,5 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 		probe = true
 	}
 }
+
+var ErrCancelled = errors.New("cancelled")

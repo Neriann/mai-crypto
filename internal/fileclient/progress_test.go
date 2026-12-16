@@ -1,0 +1,42 @@
+package fileclient
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptrace"
+	"testing"
+)
+
+func TestProgressPhases(t *testing.T) {
+	c := isolated(t)
+	p := new(Progress)
+	ctx := WithProgress(t.Context(), p)
+	c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "HEAD" {
+			return response(404, ""), nil
+		}
+		size, e := io.Copy(io.Discard, r.Body)
+		check(t, e)
+		snap := p.Snapshot()
+		if snap.Stage != Send || snap.Bytes != size || size != snap.Total || p.Operation().Name != "file" {
+			t.Fatal(snap)
+		}
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		if p.Snapshot().Stage != Confirm {
+			t.Fatal("missing confirmation phase")
+		}
+		return response(409, ""), nil
+	})
+	if c.Upload(ctx, "token", "file", "magenta", make([]byte, 16), []byte("hello")) == nil {
+		t.Fatal("sent bytes treated as success")
+	}
+	for _, stage := range []string{Encrypt, Verify, Decrypt, Receive} {
+		r := &countedReader{bytes.NewReader([]byte("abcd")), startPhase(ctx, stage, -1)}
+		_, e := io.CopyN(io.Discard, r, 2)
+		check(t, e)
+		if v := p.Snapshot(); v.Stage != stage || v.Bytes != 2 || v.Total != -1 {
+			t.Fatal(v)
+		}
+	}
+}

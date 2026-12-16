@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"time"
 )
 
@@ -156,6 +157,15 @@ func (c *Client) send(ctx context.Context, method, route, token, kind string, bo
 			req.Header.Set("Operation-ID", op.ID)
 			req.Header.Set("Content-SHA256", op.Digest)
 			req.ContentLength = op.Size
+			if reader, ok := r.(*countedReader); ok && reader.phase != nil {
+				p := ctx.Value(progressKey{}).(*Progress)
+				trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil && reader.phase.bytes.Load() == op.Size {
+						p.current.CompareAndSwap(reader.phase, &phase{stage: Confirm, start: time.Now()})
+					}
+				}}
+				req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+			}
 		}
 		client := *c.http
 		if op != nil || body == nil {

@@ -144,7 +144,7 @@ func (s *Store) List(login string) ([]fileapi.File, error) {
 	return files, nil
 }
 
-func (s *Store) OpenFile(login, name string) (io.ReadCloser, error) {
+func (s *Store) OpenFile(login, name string) (*os.File, error) {
 	if !ValidLogin(login) || !ValidName(name) {
 		return nil, ErrName
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
@@ -102,6 +103,12 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 		return
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	if _, err := io.CopyBuffer(w, file, make([]byte, 64*1024)); err != nil {
 		panic(http.ErrAbortHandler)

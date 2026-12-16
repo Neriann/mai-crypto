@@ -68,6 +68,11 @@ func SealStream(name string, key []byte, src io.Reader, dst io.Writer) error {
 // src must be a private, immutable temporary file (or an immutable reader).
 // dst must not be published unless the entire operation succeeds.
 func OpenStream(name string, key []byte, src io.ReadSeeker, dst io.Writer) error {
+    return OpenStreamObserved(name,key,src,dst,nil)
+}
+
+// OpenStreamObserved reports ciphertext size once authentication succeeds.
+func OpenStreamObserved(name string, key []byte, src io.ReadSeeker, dst io.Writer, verified func(int64)) error {
     block, id, err := algorithm(name, key)
     if err != nil { return err }
     size := block.BlockSize()
@@ -93,6 +98,7 @@ func OpenStream(name string, key []byte, src io.ReadSeeker, dst io.Writer) error
     expected := make([]byte, sha256.Size)
     if _, err := io.ReadFull(src, expected); err != nil { return err }
     if !hmac.Equal(mac.Sum(nil), expected) { return ErrEnvelope }
+    if verified != nil { verified(body) }
     if _, err := src.Seek(int64(headerSize), io.SeekStart); err != nil { return err }
     previous := append([]byte(nil), header[len(magic)+1:]...)
     for remaining = body; remaining > 0; {

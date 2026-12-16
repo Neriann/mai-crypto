@@ -48,7 +48,7 @@ func (c *Client) UploadFile(ctx context.Context, token, name, algorithm string, 
 		return err
 	}
 	return c.prepare(ctx, token, name, func(w io.Writer) error {
-		if err := filecrypt.SealStream(algorithm, key, contextReader{ctx, in}, w); err != nil {
+		if err := filecrypt.SealStream(algorithm, key, &countedReader{contextReader{ctx, in}, startPhase(ctx, Encrypt, info.Size())}, w); err != nil {
 			return err
 		}
 		return c.checkUpload(ctx, token, route)
@@ -86,7 +86,8 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 		}
 		defer os.Remove(encrypted.Name())
 		defer encrypted.Close()
-		if _, err := io.CopyBuffer(encrypted, resp.Body, make([]byte, filecrypt.StreamBatch)); err != nil {
+		received, err := io.CopyBuffer(encrypted, &countedReader{resp.Body, startPhase(ctx, Receive, resp.ContentLength)}, make([]byte, filecrypt.StreamBatch))
+		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -95,7 +96,10 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 		if err := checkDestination(destination); err != nil {
 			return err
 		}
-		writeErr := filecrypt.OpenStream(algorithm, key, contextReadSeeker{contextReader{ctx, encrypted}, encrypted}, contextWriter{ctx, out})
+		reader := &countedReader{encrypted, startPhase(ctx, Verify, received)}
+		writeErr := filecrypt.OpenStreamObserved(algorithm, key, contextReadSeeker{contextReader{ctx, reader}, encrypted}, contextWriter{ctx, out}, func(body int64) {
+			reader.phase = startPhase(ctx, Decrypt, body)
+		})
 		closeErr := out.Close()
 		if err := errors.Join(writeErr, closeErr); err != nil {
 			return err
@@ -103,6 +107,7 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		startPhase(ctx, Publish, 0)
 		return os.Link(out.Name(), destination)
 	})
 }
