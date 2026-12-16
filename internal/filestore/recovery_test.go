@@ -1,0 +1,264 @@
+package filestore
+
+import (
+	"bytes"
+	"coursework/internal/fileapi"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func must(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func openTest(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, e := Open(dir)
+	must(t, e)
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+func TestLegacyAtomic(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Mkdir(dir+"/accounts", 0700))
+	record := bytes.Repeat([]byte{7}, 48)
+	must(t, os.WriteFile(dir+"/accounts/alice", record, 0600))
+	must(t, os.WriteFile(dir+"/accounts/bob", record[:3], 0600))
+	if s, e := Open(dir); e == nil {
+		s.Close()
+		t.Fatal("corrupt migration accepted")
+	}
+	must(t, os.WriteFile(dir+"/accounts/bob", record, 0600))
+	s := openTest(t, dir)
+	for _, user := range []string{"alice", "bob"} {
+		data, e := s.Account(user)
+		must(t, e)
+		if !bytes.Equal(data, record) {
+			t.Fatal(user)
+		}
+		src, e := os.ReadFile(dir + "/accounts/" + user)
+		must(t, e)
+		if !bytes.Equal(src, data) {
+			t.Fatal("source changed")
+		}
+	}
+	must(t, s.Close())
+	s = openTest(t, dir)
+	var count int
+	must(t, s.db.QueryRow("SELECT count(*) FROM users").Scan(&count))
+	if count != 2 {
+		t.Fatal(count)
+	}
+	must(t, s.Close())
+	must(t, os.WriteFile(dir+"/rotation.key", make([]byte, 32), 0600))
+	if s, e := Open(dir); e == nil {
+		s.Close()
+		t.Fatal("key substitution accepted")
+	}
+}
+func TestRotationRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir)
+	must(t, s.SaveAccount("u", make([]byte, 48)))
+	first, e := s.Issue("u", "")
+	must(t, e)
+	_, e = s.db.Exec("UPDATE sessions SET expires=0")
+	must(t, e)
+	if _, e = s.Login(first.Token); e == nil {
+		t.Fatal("expired access")
+	}
+	var group sync.WaitGroup
+	results := make([]fileapi.Session, 8)
+	for i := range results {
+		group.Go(func() {
+			p, e := s.Issue("", first.Refresh)
+			if e != nil {
+				t.Error(e)
+			}
+			results[i] = p
+		})
+	}
+	group.Wait()
+	p := results[0]
+	for _, v := range results {
+		if p != v || v == first {
+			t.Fatal("rotation diverged")
+		}
+	}
+	snapshot := func() [4]int64 {
+		var v [4]int64
+		var ciphertext []byte
+		must(t, s.db.QueryRow("SELECT count(*),max(until_ns),expires,deadline,max(pair) FROM refresh_tokens JOIN sessions ON sid=id").Scan(&v[0], &v[1], &v[2], &v[3], &ciphertext))
+		if v[0] != 2 || len(ciphertext) == 0 || bytes.Contains(ciphertext, []byte(p.Token)) {
+			t.Fatal("invalid replay record")
+		}
+		return v
+	}
+	before := snapshot()
+	must(t, s.Close())
+	s = openTest(t, dir)
+	got, e := s.Issue("", first.Refresh)
+	must(t, e)
+	if got != p || snapshot() != before {
+		t.Fatal("grace changed")
+	}
+	if _, e = s.Issue("", randomToken()); e == nil {
+		t.Fatal("unknown token")
+	}
+	_, e = s.Login(p.Token)
+	must(t, e)
+	must(t, s.Logout(p.Token))
+	for _, r := range []string{first.Refresh, p.Refresh} {
+		if _, e = s.Issue("", r); e == nil {
+			t.Fatal("logout bypassed")
+		}
+	}
+	var n int
+	must(t, s.db.QueryRow("SELECT count(pair) FROM refresh_tokens").Scan(&n))
+	if n != 0 {
+		t.Fatal("ciphertext survived logout")
+	}
+}
+func TestReplayRevokes(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		s := openTest(t, t.TempDir())
+		must(t, s.SaveAccount("u", make([]byte, 48)))
+		a, e := s.Issue("u", "")
+		must(t, e)
+		b, e := s.Issue("", a.Refresh)
+		must(t, e)
+		if old {
+			b, e = s.Issue("", b.Refresh)
+			must(t, e)
+		} else {
+			_, e = s.db.Exec("UPDATE refresh_tokens SET until_ns=0 WHERE pair IS NOT NULL")
+			must(t, e)
+			must(t, s.purge())
+		}
+		if _, e = s.Issue("", a.Refresh); !errors.Is(e, ErrUnauthorized) {
+			t.Fatal(e)
+		}
+		if _, e = s.Login(b.Token); e == nil {
+			t.Fatal("session survived replay")
+		}
+		var revoked, retained int
+		must(t, s.db.QueryRow("SELECT revoked,count(pair) FROM sessions JOIN refresh_tokens ON sid=id").Scan(&revoked, &retained))
+		if revoked != 1 || retained != 0 {
+			t.Fatal(revoked, retained)
+		}
+	}
+}
+func TestPublicationRecovery(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir)
+	must(t, s.SaveAccount("u", make([]byte, 48)))
+	must(t, os.Mkdir(dir+"/files/u", 0700))
+	data := []byte("body")
+	sum := fmt.Sprintf("%x", sha256.Sum256(data))
+	for i, name := range []string{"linked", "foreign", "partial", "absent"} {
+		id := fmt.Sprintf("%032x", i)
+		_, e := s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES('u',?,?,?,'pending')", id, name, sum)
+		must(t, e)
+		stage := dir + "/" + witness("u", id)
+		final := dir + "/files/u/" + name
+		switch i {
+		case 0:
+			must(t, os.WriteFile(stage, data, 0600))
+			must(t, os.Link(stage, final))
+		case 1:
+			must(t, os.WriteFile(stage, data, 0600))
+			must(t, os.WriteFile(final, data, 0600))
+		case 2:
+			must(t, os.WriteFile(dir+"/files/u/.body-abc", data[:1], 0600))
+		}
+	}
+	must(t, s.Close())
+	s = openTest(t, dir)
+	list, e := s.Operations("u")
+	must(t, e)
+	if len(list) != 4 {
+		t.Fatal(list)
+	}
+	for _, o := range list {
+		if o.Name == "linked" {
+			if o.Status != "completed" || o.Size != 4 {
+				t.Fatal(o)
+			}
+		} else if o.Status != "pending" {
+			t.Fatal(o)
+		}
+	}
+	entries, e := os.ReadDir(dir + "/files/u")
+	must(t, e)
+	if len(entries) != 2 {
+		t.Fatal(entries)
+	}
+}
+func TestParallelPublishAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir)
+	must(t, s.SaveAccount("u", make([]byte, 48)))
+	id := strings.Repeat("a", 32)
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("body")))
+	start := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error)
+	blocked := func(id, name string) {
+		r := strings.NewReader("body")
+		var once sync.Once
+		_, e := s.Upload("u", id, name, sum, readerFunc(func(p []byte) (int, error) { once.Do(func() { close(start); <-release }); return r.Read(p) }))
+		done <- e
+	}
+	go blocked(id, "f")
+	<-start
+	o, e := s.Upload("u", id, "f", sum, strings.NewReader("body"))
+	must(t, e)
+	close(release)
+	must(t, <-done)
+	got, e := s.Operation("u", id, true)
+	must(t, e)
+	if got != o || o.Status != "completed" {
+		t.Fatal(got)
+	}
+	for _, v := range [][2]string{{"other", "body"}, {"f", "fake"}} {
+		if _, e = s.Upload("u", id, v[0], sum, strings.NewReader(v[1])); !errors.Is(e, ErrConflict) {
+			t.Fatal(e)
+		}
+	}
+	start = make(chan struct{})
+	release = make(chan struct{})
+	id = strings.Repeat("b", 32)
+	go blocked(id, "g")
+	<-start
+	got, e = s.Operation("u", id, true)
+	must(t, e)
+	if got.Status != "cancelled" {
+		t.Fatal(got)
+	}
+	close(release)
+	if !errors.Is(<-done, ErrConflict) {
+		t.Fatal("late publication")
+	}
+	list, e := s.Operations("u")
+	must(t, e)
+	if len(list) != 2 {
+		t.Fatal(list)
+	}
+	entries, e := os.ReadDir(dir + "/files/u")
+	must(t, e)
+	if len(entries) != 1 || entries[0].Name() != "f" {
+		t.Fatal(entries)
+	}
+	b, e := os.ReadFile(dir + "/files/u/f")
+	must(t, e)
+	if string(b) != "body" {
+		t.Fatal("overwritten")
+	}
+}

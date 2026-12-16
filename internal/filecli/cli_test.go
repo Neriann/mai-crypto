@@ -2,6 +2,7 @@ package filecli
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ func TestConsole(t *testing.T) {
 	defer store.Close()
 	server := httptest.NewServer(fileserver.New(store))
 	defer server.Close()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +84,7 @@ func TestConsoleProcessesInputDuringRequest(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(finish)
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +143,7 @@ func TestConsoleWaitAllowsConcurrentCommands(t *testing.T) {
 	defer server.Close()
 	defer releaseUpload()
 	defer releaseDelete()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +229,7 @@ func TestConsoleLogoutCancelsRequestsAndAllowsLogin(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -290,6 +295,7 @@ func TestConsoleLogoutDuringLogin(t *testing.T) {
 		w.Write([]byte(`{"token":"new"}`))
 	}))
 	defer server.Close()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -350,6 +356,7 @@ func TestConsoleBackAtEveryPrompt(t *testing.T) {
 					}
 				}))
 				defer server.Close()
+				t.Setenv("MAI_STATE", t.TempDir()+"/state")
 				client, err := fileclient.New(server.URL)
 				if err != nil {
 					t.Fatal(err)
@@ -384,5 +391,138 @@ func TestConsoleBackAtEveryPrompt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestLogoutUploadOrder(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprint(offline), func(t *testing.T) {
+			t.Setenv("MAI_STATE", t.TempDir()+"/client")
+			source := t.TempDir() + "/source"
+			if err := os.WriteFile(source, []byte("file"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan string, 1)
+			events := make(chan string, 5)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/operations":
+					io.WriteString(w, "[]")
+				case r.URL.Path == "/v1/login":
+					io.WriteString(w, `{"token":"access"}`)
+				case r.Method == "HEAD":
+					w.WriteHeader(404)
+				case r.Method == "PUT":
+					io.Copy(io.Discard, r.Body)
+					started <- r.Header.Get("Operation-ID")
+					<-r.Context().Done()
+				case strings.HasSuffix(r.URL.Path, "/cancel"):
+					events <- "cancel"
+					if offline {
+						w.WriteHeader(503)
+						return
+					}
+					fmt.Fprintf(w, `{"operation_id":%q,"status":"cancelled"}`, strings.Split(r.URL.Path, "/")[3])
+				case r.URL.Path == "/v1/logout":
+					events <- "logout"
+					w.WriteHeader(204)
+				default:
+					t.Errorf("unexpected %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			client, err := fileclient.New(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, input := io.Pipe()
+			defer input.Close()
+			defer in.Close()
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() { done <- Run(t.Context(), client, in, &out) }()
+			fmt.Fprintf(input, "login\nu\npassword\nsync\nupload\nf\n%s\nmagenta\n000102030405060708090a0b0c0d0e0f\n", source)
+			var id string
+			select {
+			case id = <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("upload not started")
+			}
+			io.WriteString(input, "logout\nback\nlogout\ncancel\nsync\nlogin\nu\npassword\nsync\noperations\nsync\nexit\n")
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("logout blocked")
+			}
+			if offline && (len(events) != 4 || <-events != "cancel" || <-events != "cancel") {
+				t.Fatal("expected three cancellation attempts")
+			}
+			if len(events) != 2 || <-events != "cancel" || <-events != "logout" {
+				t.Fatal("wrong cancellation order")
+			}
+			ids, err := client.Local("access")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if offline {
+				if !strings.Contains(out.String(), "результат отмены неизвестен") || len(ids) != 1 || ids[0] != id {
+					t.Fatal(out.String(), ids)
+				}
+			} else if len(ids) != 0 || !strings.Contains(out.String(), id+": cancelled") {
+				t.Fatal(out.String(), ids)
+			}
+		})
+	}
+}
+
+func TestLogoutWait(t *testing.T) {
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/login":
+			io.WriteString(w, `{"token":"session"}`)
+		case "/v1/files":
+			close(started)
+			select {
+			case <-r.Context().Done():
+				t.Error("wait cancelled request")
+			case <-release:
+				io.WriteString(w, "[]")
+			}
+		case "/v1/logout":
+			w.WriteHeader(204)
+		}
+	}))
+	defer server.Close()
+	client, err := fileclient.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, input := io.Pipe()
+	defer in.Close()
+	defer input.Close()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), client, in, &out) }()
+	io.WriteString(input, "login\nu\npassword\nsync\nlist\n")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not start")
+	}
+	io.WriteString(input, "logout\n")
+	io.WriteString(input, "wait\n")
+	close(release)
+	io.WriteString(input, "sync\nexit\n")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "list: готово") || strings.Index(text, "list: готово") >= strings.Index(text, "logout: готово") {
+		t.Fatal(text)
 	}
 }

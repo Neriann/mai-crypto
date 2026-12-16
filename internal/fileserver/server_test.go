@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 
 	"errors"
 	"net/http"
@@ -33,6 +34,7 @@ func setup(t *testing.T) (*fileclient.Client, *httptest.Server, *filestore.Store
 
 func connect(t *testing.T, server *httptest.Server) *fileclient.Client {
 	t.Helper()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := fileclient.New(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -232,5 +234,47 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 		if err != nil || !bytes.Equal(got, message) {
 			t.Fatalf("saved file after logout: %q, %v", got, err)
 		}
+	}
+}
+
+func TestMigratedLoginAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(dir+"/accounts", 0700); err != nil {
+		t.Fatal(err)
+	}
+	salt := bytes.Repeat([]byte{1}, 16)
+	record := append(salt, passwordHash(password, salt)...)
+	if err := os.WriteFile(dir+"/accounts/legacy", record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := filestore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	server := httptest.NewServer(New(store))
+	defer server.Close()
+	client := connect(t, server)
+	token := login(t, client, "legacy")
+	db, err := sql.Open("sqlite3", dir+"/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("UPDATE sessions SET expires=0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.List(t.Context(), token); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err = db.QueryRow("SELECT count(*) FROM refresh_tokens").Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	if err = client.Logout(t.Context(), token); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRow("SELECT revoked FROM sessions").Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
 	}
 }

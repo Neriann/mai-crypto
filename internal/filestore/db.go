@@ -67,6 +67,13 @@ func (s *Store) init(dir string) error {
 	if err != nil {
 		return err
 	}
+	dbFile, err := s.root.OpenFile("state.db", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(dbFile.Chmod(0600), dbFile.Close()); err != nil {
+		return err
+	}
 	u := url.URL{Scheme: "file", Path: filepath.Join(abs, "state.db")}
 	s.db, err = sql.Open("sqlite3", u.String()+"?_foreign_keys=on&_synchronous=FULL&_secure_delete=on&_txlock=immediate")
 	if err != nil {

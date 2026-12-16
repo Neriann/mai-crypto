@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 var ValidID = regexp.MustCompile("^[0-9a-f]{32}$").MatchString
@@ -150,7 +151,8 @@ func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, erro
 		if _, err = s.db.Exec("UPDATE operations SET status='cancelled' WHERE login=? AND id=? AND status='pending'", user, id); err != nil {
 			return o, err
 		}
-		for temp := range s.active[user+"/"+id] {
+		for temp, stop := range s.active[user+"/"+id] {
+			stop.Store(true)
 			if e := s.root.Remove(temp); e != nil && !errors.Is(e, fs.ErrNotExist) {
 				return o, e
 			}
@@ -158,7 +160,7 @@ func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, erro
 	}
 	return s.lookup(user, id)
 }
-func (s *Store) beginUpload(user, id, name, sum, temp string) (*os.File, error) {
+func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool) (*os.File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !ValidLogin(user) || !ValidName(name) || !ValidID(id) || !validDigest(sum) {
@@ -191,16 +193,17 @@ func (s *Store) beginUpload(user, id, name, sum, temp string) (*os.File, error) 
 	}
 	key := user + "/" + id
 	if s.active[key] == nil {
-		s.active[key] = map[string]struct{}{}
+		s.active[key] = map[string]*atomic.Bool{}
 	}
-	s.active[key][temp] = struct{}{}
+	s.active[key][temp] = stop
 	return f, nil
 }
 func (s *Store) Upload(user, id, name, sum string, body io.Reader) (fileapi.Operation, error) {
 	var o fileapi.Operation
 	dir := "files/" + user
 	temp := dir + "/.body-" + randomToken()
-	f, err := s.beginUpload(user, id, name, sum, temp)
+	var stop atomic.Bool
+	f, err := s.beginUpload(user, id, name, sum, temp, &stop)
 	if err != nil {
 		return o, err
 	}
@@ -215,7 +218,7 @@ func (s *Store) Upload(user, id, name, sum string, body io.Reader) (fileapi.Oper
 		s.root.Remove(temp)
 	}()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), body)
+	n, err := io.Copy(uploadWriter{io.MultiWriter(f, h), &stop}, body)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -265,4 +268,16 @@ func (s *Store) Upload(user, id, name, sum string, body io.Reader) (fileapi.Oper
 		return o, err
 	}
 	return s.lookup(user, id)
+}
+
+type uploadWriter struct {
+	io.Writer
+	stop *atomic.Bool
+}
+
+func (w uploadWriter) Write(p []byte) (int, error) {
+	if w.stop.Load() {
+		return 0, ErrConflict
+	}
+	return w.Writer.Write(p)
 }

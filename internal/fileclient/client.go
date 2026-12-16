@@ -170,7 +170,7 @@ func (c *Client) request(ctx context.Context, method, route, token, contentType 
 		result, err = readBounded(resp.Body, filecrypt.MaxEnvelope)
 		return err
 	}
-	if method == "GET" || method == "HEAD" || strings.HasSuffix(route, "/cancel") {
+	if method == "GET" || method == "HEAD" || method == "POST" && strings.HasSuffix(route, "/cancel") {
 		err := retry(ctx, run)
 		return result, err
 	}

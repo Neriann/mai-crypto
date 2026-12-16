@@ -104,11 +104,23 @@ func removeTask(dir string) error {
 	if e != nil {
 		return e
 	}
+	marker := filepath.Join(dir, ".owner")
+	if len(entries) > 0 {
+		data, err := os.ReadFile(marker)
+		if err != nil || string(data) != filepath.Base(dir) {
+			return errors.New("unrecognized workspace")
+		}
+	}
 	for _, entry := range entries {
 		if entry.Type().IsRegular() && (strings.HasPrefix(entry.Name(), "plain-") || strings.HasPrefix(entry.Name(), "cipher-")) {
 			if e = os.Remove(filepath.Join(dir, entry.Name())); e != nil {
 				return e
 			}
+		}
+	}
+	if len(entries) > 0 {
+		if e = os.Remove(marker); e != nil {
+			return e
 		}
 	}
 	return os.Remove(dir)
@@ -143,6 +155,12 @@ func (c *Client) workspace(dest string) (string, func(), error) {
 		e = os.Mkdir(dir, 0700)
 	}
 	if e != nil {
+		os.Remove(path)
+		f.Close()
+		return "", nil, e
+	}
+	if e = os.WriteFile(filepath.Join(dir, ".owner"), []byte(filepath.Base(dir)), 0600); e != nil {
+		os.Remove(dir)
 		os.Remove(path)
 		f.Close()
 		return "", nil, e

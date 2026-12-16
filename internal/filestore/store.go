@@ -43,7 +43,7 @@ type Store struct {
 	lock   *os.File
 	box    cipher.AEAD
 	mu     sync.Mutex
-	active map[string]map[string]struct{}
+	active map[string]map[string]*atomic.Bool
 	stop   chan struct{}
 	wg     sync.WaitGroup
 }
@@ -62,7 +62,7 @@ func Open(directory string) (*Store, error) {
 			return nil, err
 		}
 	}
-	s := &Store{root: root, active: make(map[string]map[string]struct{}), stop: make(chan struct{})}
+	s := &Store{root: root, active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
 	if err := s.init(directory); err != nil {
 		s.Close()
 		return nil, err

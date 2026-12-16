@@ -21,6 +21,7 @@ func TestInvalidAddress(t *testing.T) {
 }
 
 func TestClientServerErrors(t *testing.T) {
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := New("https://example.test/")
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +77,7 @@ func TestClientServerErrors(t *testing.T) {
 }
 
 func TestLocalInputErrors(t *testing.T) {
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
 	client, err := New("http://example.test")
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +105,7 @@ func (f transport) RoundTrip(request *http.Request) (*http.Response, error) { re
 func TestUploadChecksBeforeAndAfterEncryption(t *testing.T) {
 	for _, existingInitially := range []bool{true, false} {
 		t.Run(map[bool]string{true: "already exists", false: "appears during encryption"}[existingInitially], func(t *testing.T) {
+			t.Setenv("MAI_STATE", t.TempDir()+"/state")
 			client, err := New("http://example.test")
 			if err != nil {
 				t.Fatal(err)
@@ -156,6 +159,7 @@ func TestUploadChecksBeforeAndAfterEncryption(t *testing.T) {
 func TestDownloadChecksDestinationBeforeTransferAndDecryption(t *testing.T) {
 	for _, existingInitially := range []bool{true, false} {
 		t.Run(map[bool]string{true: "already exists", false: "appears during download"}[existingInitially], func(t *testing.T) {
+			t.Setenv("MAI_STATE", t.TempDir()+"/state")
 			client, err := New("http://example.test")
 			if err != nil {
 				t.Fatal(err)
