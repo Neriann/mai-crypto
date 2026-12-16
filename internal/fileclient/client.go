@@ -67,6 +67,11 @@ func (c *Client) Login(ctx context.Context, login, password string) (string, err
 	return session.Token, nil
 }
 
+func (c *Client) Logout(ctx context.Context, token string) error {
+	_, err := c.request(ctx, http.MethodPost, fileapi.Logout, token, "", nil, http.StatusNoContent)
+	return err
+}
+
 func (c *Client) credentials(ctx context.Context, route, login, password string, status int) ([]byte, error) {
 	data, err := json.Marshal(fileapi.Credentials{Login: login, Password: password})
 	if err != nil {

@@ -18,12 +18,12 @@ printf 'MAI coursework\n' > "$work/small.txt"
 dd if=/dev/zero of="$work/large.bin" bs=1M count=9 status=none
 key=000102030405060708090a0b0c0d0e0f
 {
-  printf 'register\ndemo\ndemo-password\nwait\nlogin\ndemo\ndemo-password\nwait\n'
-  printf 'upload\nsmall.bin\n%s\nmagenta\n%s\nwait\n' "$work/small.txt" "$key"
-  printf 'upload\nlarge.bin\n%s\nmacguffin\n%s\nwait\n' "$work/large.bin" "$key"
-  printf 'list\nwait\n'
-  printf 'download\nsmall.bin\n%s\nmagenta\n%s\nwait\n' "$work/small.out" "$key"
-  printf 'download\nlarge.bin\n%s\nmacguffin\n%s\nwait\n' "$work/large.out" "$key"
+  printf 'register\ndemo\ndemo-password\nsync\nlogin\ndemo\ndemo-password\nsync\n'
+  printf 'upload\nsmall.bin\n%s\nmagenta\n%s\nsync\n' "$work/small.txt" "$key"
+  printf 'upload\nlarge.bin\n%s\nmacguffin\n%s\nsync\n' "$work/large.bin" "$key"
+  printf 'list\nsync\n'
+  printf 'download\nsmall.bin\n%s\nmagenta\n%s\nsync\n' "$work/small.out" "$key"
+  printf 'download\nlarge.bin\n%s\nmacguffin\n%s\nsync\n' "$work/large.out" "$key"
   printf 'exit\n'
 } | "$work/client" -server "http://127.0.0.1:$port" | tee "$work/client.log"
 cmp "$work/small.txt" "$work/small.out"

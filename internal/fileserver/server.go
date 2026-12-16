@@ -27,6 +27,7 @@ func New(store *filestore.Store) http.Handler {
 	mux.HandleFunc("POST "+fileapi.Login, func(w http.ResponseWriter, r *http.Request) {
 		s.credentials(w, r, false)
 	})
+	mux.HandleFunc("POST "+fileapi.Logout, s.withLogin(s.logout))
 	mux.HandleFunc("GET "+fileapi.Files, s.withLogin(s.list))
 	mux.HandleFunc("PUT "+fileapi.Files+"/{name}", s.withLogin(s.save))
 	mux.HandleFunc("GET "+fileapi.Files+"/{name}", s.withLogin(s.download))

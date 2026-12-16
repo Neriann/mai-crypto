@@ -217,3 +217,30 @@ func TestExpiredSession(t *testing.T) {
 		t.Fatal("expired session survived")
 	}
 }
+
+func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
+	client, _, _, _ := setup(t)
+	ctx := t.Context()
+	token := register(t, client, "alice")
+	other := login(t, client, "alice")
+	key := make([]byte, 16)
+	message := []byte("saved before logout")
+	if err := client.Upload(ctx, token, "saved", "magenta", key, message); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Logout(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	_, err := client.List(ctx, token)
+	status(t, err, http.StatusUnauthorized)
+	status(t, client.Logout(ctx, token), http.StatusUnauthorized)
+	for _, invalid := range []string{"", "bad", strings.Repeat("0", 64)} {
+		status(t, client.Logout(ctx, invalid), http.StatusUnauthorized)
+	}
+	for _, valid := range []string{other, login(t, client, "alice")} {
+		got, err := client.Download(ctx, valid, "saved", "magenta", key)
+		if err != nil || !bytes.Equal(got, message) {
+			t.Fatalf("saved file after logout: %q, %v", got, err)
+		}
+	}
+}

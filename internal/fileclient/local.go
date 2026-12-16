@@ -39,6 +39,11 @@ func (r contextReader) Read(p []byte) (int,error) {
     return r.reader.Read(p)
 }
 
+type contextReadSeeker struct {
+    contextReader
+    io.Seeker
+}
+
 func (c *Client) UploadFile(ctx context.Context, token, name, algorithm string, key []byte, source string) error {
     route, err := fileRoute(name)
     if err != nil { return err }
@@ -78,7 +83,7 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
     out, err := os.CreateTemp(filepath.Dir(destination), ".download-*")
     if err != nil { return err }
     defer os.Remove(out.Name())
-    writeErr := filecrypt.OpenStream(algorithm, key, encrypted, contextWriter{ctx,out})
+    writeErr := filecrypt.OpenStream(algorithm, key, contextReadSeeker{contextReader{ctx, encrypted}, encrypted}, contextWriter{ctx,out})
     closeErr := out.Close()
     if err := errors.Join(writeErr, closeErr); err != nil { return err }
     if err := ctx.Err(); err != nil { return err }

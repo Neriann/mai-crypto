@@ -3,6 +3,7 @@ package fileapi
 const (
 	Register       = "/v1/register"
 	Login          = "/v1/login"
+	Logout         = "/v1/logout"
 	Files          = "/v1/files"
 	MaxCredentials = 4096
 )

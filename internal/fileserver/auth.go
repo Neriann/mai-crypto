@@ -84,15 +84,10 @@ func (s *Server) credentials(w http.ResponseWriter, r *http.Request, register bo
 }
 
 func (s *Server) login(r *http.Request) (string, bool) {
-	value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || len(value) != 64 {
+	key, ok := sessionKey(r)
+	if !ok {
 		return "", false
 	}
-	token, err := hex.DecodeString(value)
-	if err != nil {
-		return "", false
-	}
-	key := sha256.Sum256(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, ok := s.sessions[key]
@@ -101,4 +96,24 @@ func (s *Server) login(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return current.login, true
+}
+
+func sessionKey(r *http.Request) ([sha256.Size]byte, bool) {
+	value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(value) != 64 {
+		return [sha256.Size]byte{}, false
+	}
+	token, err := hex.DecodeString(value)
+	if err != nil {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256(token), true
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ string) {
+	key, _ := sessionKey(r) // withLogin has validated the bearer token.
+	s.mu.Lock()
+	delete(s.sessions, key)
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
