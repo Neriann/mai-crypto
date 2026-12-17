@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"coursework/internal/fileapi"
+	"coursework/internal/fileserver"
+	"coursework/internal/filestore"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -56,7 +62,9 @@ func TestShutdown(t *testing.T) {
 			}
 			signals := make(chan os.Signal, 2)
 			done := make(chan error, 1)
-			go func() { done <- waitForShutdown(server, served, signals, timeout) }()
+			go func() {
+				done <- waitForShutdown(server, func(context.Context) error { return nil }, served, signals, timeout)
+			}()
 			signals <- syscall.SIGTERM
 			select {
 			case <-stopping:
@@ -89,5 +97,81 @@ func TestShutdown(t *testing.T) {
 				t.Fatal("request stalled")
 			}
 		})
+	}
+}
+
+// During local encryption there is no open request between registration
+// and the second HEAD. Both HEAD and PUT must work on fresh connections.
+func TestShutdownBetweenUploadRequests(t *testing.T) {
+	store, err := filestore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.SaveAccount("u", make([]byte, 48)); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := store.Issue("u", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 32)
+	if err = store.RegisterUpload("u", id, "lesson.mp4"); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: fileserver.New(store)}
+	defer server.Close()
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ln) }()
+	signals := make(chan os.Signal, 2)
+	done := make(chan error, 1)
+	go func() { done <- waitForShutdown(server, store.Drain, served, signals, 5*time.Second) }()
+	signals <- syscall.SIGTERM
+	client := http.Client{Timeout: 2 * time.Second}
+	request := func(method, path, body string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, "http://"+ln.Addr().String()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Close = true
+		req.Header.Set("Authorization", "Bearer "+pair.Token)
+		req.Header.Set("Operation-ID", id)
+		req.Header.Set("Content-SHA256", fmt.Sprintf("%x", sha256.Sum256([]byte(body))))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	// A missing download source gives 404 before the registration gate closes.
+	for {
+		code := request("POST", fileapi.Operations, `{"type":"download","operation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"missing"}`)
+		if code == 503 {
+			break
+		}
+		if code != 404 {
+			t.Fatal(code)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	path := fileapi.Files + "/lesson.mp4"
+	if code := request("HEAD", path, ""); code != 404 {
+		t.Fatal(code)
+	}
+	if code := request("PUT", path, "sealed"); code != 201 {
+		t.Fatal(code)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	op, err := store.Operation("u", id, false)
+	if err != nil || op.Status != fileapi.Completed {
+		t.Fatal(op, err)
 	}
 }

@@ -20,6 +20,7 @@ import (
 )
 
 var (
+	ErrDraining = errors.New("server is shutting down")
 	ErrName     = errors.New("invalid login or file name")
 	ErrConflict = errors.New("already exists")
 	ErrNotFound = errors.New("file not found")
@@ -38,17 +39,19 @@ func ValidName(name string) bool {
 }
 
 type Store struct {
-	closed    atomic.Bool
-	root      *os.Root
-	db        *sql.DB
-	lock      *os.File
-	box       cipher.AEAD
-	mu        sync.Mutex
-	now       func() time.Time
-	downloads map[string]map[*os.File]bool
-	active    map[string]map[string]*atomic.Bool
-	stop      chan struct{}
-	wg        sync.WaitGroup
+	closed       atomic.Bool
+	draining     bool // guarded by mu
+	startupRowID int64
+	root         *os.Root
+	db           *sql.DB
+	lock         *os.File
+	box          cipher.AEAD
+	mu           sync.Mutex
+	now          func() time.Time
+	downloads    map[string]map[*os.File]bool
+	active       map[string]map[string]*atomic.Bool
+	stop         chan struct{}
+	wg           sync.WaitGroup
 }
 
 func Open(directory string) (*Store, error) {

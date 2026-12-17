@@ -21,7 +21,7 @@ func main() {
 	directory := flag.String("data", "data", "server data directory")
 	cert := flag.String("tls-cert", "", "TLS certificate")
 	key := flag.String("tls-key", "", "TLS private key")
-	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "maximum wait for active HTTP requests on shutdown")
+	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "maximum wait for pending transfers and active HTTP requests on shutdown")
 	flag.Parse()
 	if *timeout <= 0 {
 		log.Fatal("-shutdown-timeout must be positive")
@@ -49,28 +49,36 @@ func main() {
 			served <- server.ListenAndServe()
 		}
 	}()
-	err = waitForShutdown(server, served, signals, *timeout)
+	err = waitForShutdown(server, store.Drain, served, signals, *timeout)
 	signal.Stop(signals)
 	if err = errors.Join(err, store.Close()); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func waitForShutdown(server *http.Server, served <-chan error, signals <-chan os.Signal, timeout time.Duration) error {
+func waitForShutdown(server *http.Server, drain func(context.Context) error, served <-chan error, signals <-chan os.Signal, timeout time.Duration) error {
 	select {
 	case err := <-served:
 		return err
 	case sig := <-signals:
-		log.Printf("received %s, waiting up to %s for active requests", sig, timeout)
+		log.Printf("received %s, waiting up to %s for pending transfers and active requests", sig, timeout)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	drained := make(chan error, 1)
-	go func() { drained <- server.Shutdown(ctx) }()
+	go func() {
+		if err := drain(ctx); err != nil {
+			drained <- err
+			return
+		}
+		drained <- server.Shutdown(ctx)
+	}()
 	var err error
 	select {
 	case err = <-drained:
+	case <-ctx.Done():
+		err = ctx.Err()
 	case sig := <-signals:
 		cancel()
 		err = fmt.Errorf("received second signal (%s)", sig)

@@ -125,6 +125,8 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request, login string) {
 
 func storeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, filestore.ErrDraining):
+		fail(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, filestore.ErrName), errors.Is(err, filestore.ErrEmpty):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, filestore.ErrExpired):

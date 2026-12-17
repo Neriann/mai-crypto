@@ -41,6 +41,9 @@ func (s *Store) RegisterDownload(user, id, name string) error {
 	if !errors.Is(e, ErrNotFound) {
 		return e
 	}
+	if s.draining {
+		return ErrDraining
+	}
 	f, e := s.OpenFile(user, name)
 	if e != nil {
 		return e
@@ -83,6 +86,11 @@ func (d *DownloadStream) Close() error {
 }
 func (s *Store) OpenDownload(user, id, name string) (*DownloadStream, error) {
 	if id == "" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.draining {
+			return nil, ErrDraining
+		}
 		f, e := s.OpenFile(user, name)
 		if e != nil {
 			return nil, e

@@ -101,6 +101,11 @@ func (s *Store) init(dir string) error {
 	if err = s.initSchema(); err != nil {
 		return err
 	}
+	// Operation history is retained. SQLite assigns each new row a higher
+	// rowid, even when the wall clock moves backwards.
+	if err = s.db.QueryRow("SELECT COALESCE(MAX(rowid),0) FROM operations").Scan(&s.startupRowID); err != nil {
+		return err
+	}
 	if err = s.root.MkdirAll("files", 0700); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package filestore
 
 import (
+	"context"
 	"coursework/internal/fileapi"
 	"crypto/sha256"
 	"database/sql"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 var ValidID = regexp.MustCompile("^[0-9a-f]{32}$").MatchString
@@ -211,6 +213,31 @@ func (s *Store) OperationWithType(user, id string, cancel bool, kind string) (fi
 	return s.lookup(user, id)
 }
 
+// Drain stops new transfers and waits for operations created since Open.
+// Registration and the transition to draining share the same lock.
+func (s *Store) Drain(ctx context.Context) error {
+	s.mu.Lock()
+	s.draining = true
+	s.mu.Unlock()
+
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var pending bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+   SELECT 1 FROM operations WHERE rowid > ? AND status = 'pending'
+  )`, s.startupRowID).Scan(&pending)
+		if err != nil || !pending {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
 // RegisterUpload binds the name before encryption. The digest cannot be
 // known until the client has generated the IV and sealed the container.
 func (s *Store) RegisterUpload(user, id, name string) error {
@@ -232,6 +259,9 @@ func (s *Store) RegisterUpload(user, id, name string) error {
 	if !errors.Is(err, ErrNotFound) {
 		return err
 	}
+	if s.draining {
+		return ErrDraining
+	}
 	if _, err = s.root.Lstat("files/" + user + "/" + name); err == nil {
 		return ErrConflict
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -250,6 +280,9 @@ func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool)
 	}
 	o, err := s.lookup(user, id)
 	if errors.Is(err, ErrNotFound) {
+		if s.draining {
+			return nil, ErrDraining
+		}
 		now := s.now().UnixNano()
 		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES(?,?,?,?,'pending',?,?)", user, id, name, sum, now, now)
 		if err == nil {
