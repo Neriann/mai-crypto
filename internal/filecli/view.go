@@ -118,7 +118,7 @@ func (u *terminal) taskRows(t *task, w int, now time.Time, roomy bool) []string 
 		return []string{clip(title, w)}
 	}
 	direction := "↑"
-	if t.command == "download" {
+	if t.command == "download" || t.progress.Operation().Type == "download" {
 		direction = "↓"
 	}
 	title = strings.Replace(title, t.command, direction, 1)
@@ -159,12 +159,12 @@ func (u *terminal) prompt() (string, string) {
 	case "cancel / wait / Esc":
 		tip = "cancel отменить и выйти · wait дождаться · Esc остаться"
 	case "#задача или operation_id":
-		tip = "#3 остановить задачу · ID отменить загрузку"
+		tip = "#3 остановить задачу · ID отменить операцию"
 	}
 	if u.hint != "" {
 		tip = "! " + u.hint
 	}
-	return fmt.Sprintf("%s %d/%d · %s", u.form, len(u.values)+1, len(fields[u.form]), u.field()), tip
+	return fmt.Sprintf("%s %d/%d · %s", u.form, len(u.values)+1, u.steps(), u.field()), tip
 }
 func (u *terminal) draw(screen tcell.Screen, now time.Time) {
 	sw, h := screen.Size()
@@ -266,6 +266,15 @@ func (u *terminal) draw(screen tcell.Screen, now time.Time) {
 		stop := len(history) - u.scroll
 		for i, line := range history[max(0, stop-count):stop] {
 			c.put(top+i, line.text, u.style(line.style))
+			for _, tag := range []string{"[upload]", "[download]"} {
+				if strings.HasPrefix(line.text, tag) {
+					style := u.style(accent)
+					if tag == "[download]" {
+						style = u.style(success).Bold(true)
+					}
+					c.put(top+i, tag, style)
+				}
+			}
 		}
 	}
 	screen.Show()

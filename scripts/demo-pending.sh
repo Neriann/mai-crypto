@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 phase=${1:-send}
 case "$phase" in
-  encrypt|send) ;;
-  *) echo "Usage: $0 [encrypt|send]" >&2; exit 2 ;;
+  encrypt|send|download) ;;
+  *) echo "Usage: $0 [encrypt|send|download]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 export MAI_STATE="$work/client-state"
@@ -56,10 +56,31 @@ INPUT
 client=$!
 shopt -s nullglob
 dir="$work/data/files/demo"
+if [[ "$phase" == download ]]; then
+  wait "$client"
+  client=''
+  [[ -s "$dir/sample.bin" ]]
+  "$work/client" -server "$url" >"$work/download.log" <<INPUT &
+login
+demo
+demo-password
+sync
+download
+sample.bin
+$work/restored
+macguffin
+$key
+sync
+exit
+INPUT
+  client=$!
+fi
 deadline=$((SECONDS+120))
 while (( SECONDS < deadline )); do
   if [[ "$phase" == encrypt ]]; then
     parts=("$MAI_STATE"/*/*.bin)
+  elif [[ "$phase" == download ]]; then
+    parts=("$work"/.mai-*/plain-*)
   else
     parts=("$dir"/.body-*)
   fi
@@ -73,6 +94,38 @@ while (( SECONDS < deadline )); do
   kill -0 "$client" 2>/dev/null || break
   sleep 0.005
 done
+if [[ "$phase" == download ]]; then
+  [[ -z "$server" ]]
+  wait "$client"
+  client=''
+  grep 'operation_id=' "$work/download.log"
+  leftovers=("$work"/.mai-* "$MAI_STATE"/*/*.bin)
+  [[ ${#leftovers[@]} == 0 && ! -e "$work/restored" ]]
+  id=${parts[0]##*/plain-}
+  [[ "$id" =~ ^[0-9a-f]{32}$ ]]
+  start_server
+  "$work/client" -server "$url" >"$work/recovery.log" <<INPUT
+login
+demo
+demo-password
+sync
+operations
+sync
+resume
+$id
+$key
+sync
+operations
+sync
+exit
+INPUT
+  for status in pending completed; do
+    grep -F "[download] $id $status sample.bin" "$work/recovery.log"
+  done
+  cmp "$work/source" "$work/restored"
+  echo 'PASS: download pending → completed, содержимое совпадает'
+  exit 0
+fi
 if [[ -n "$server" || -e "$dir/sample.bin" ]]; then
   cat "$work/upload.log"
   echo "Не удалось прервать передачу до публикации" >&2

@@ -38,8 +38,8 @@ var help = fmt.Sprintf(`
   ФОНОВЫЕ ОПЕРАЦИИ
     operations  История сервера и локальные ID
     status      Проверить результат по ID
-    resume      Повторить загрузку сохранённого контейнера по ID
-    cancel      Запросить отмену загрузки по ID
+    resume      Повторить отправку или скачивание по ID
+    cancel      Отменить операцию по ID
     wait        Сообщить о завершении текущих задач в фоне
     sync        Дождаться задач перед следующей командой
 
@@ -122,7 +122,7 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 				if cancelActive {
 					waitTasks(tasks)
 					for _, id := range client.Active(previousToken) {
-						c.cancelUpload(ctx, client, previousToken, id)
+						c.cancelOperation(ctx, client, previousToken, id)
 					}
 				}
 				revoke, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -195,17 +195,17 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 	switch command {
 	case "operations":
 		c.start(command, func() error {
+			list, remoteErr := client.Operations(ctx, token)
 			ids, e := client.Local(token)
 			if e != nil {
 				return e
 			}
 			c.print("Локальные ID: %v\n", ids)
-			list, e := client.Operations(ctx, token)
-			if e != nil {
-				return e
+			if remoteErr != nil {
+				return remoteErr
 			}
 			for _, o := range list {
-				c.print("%s %s %s %d байт\n", o.ID, o.Status, o.Name, o.Size)
+				c.print("[%s] %s %s %s %d байт\n", o.Type, o.ID, o.Status, o.Name, o.Size)
 			}
 			return nil
 		})
@@ -215,8 +215,21 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			return false
 		}
 		id := values[0]
+		if command == "resume" && client.DownloadAlgorithm(token, id) != "" {
+			values, ok := c.read("Ключ в hex")
+			if !ok {
+				return false
+			}
+			key, e := hex.DecodeString(strings.TrimSpace(values[0]))
+			if e != nil || len(key) == 0 {
+				c.print("Неверный формат ключа.\n")
+				return true
+			}
+			c.start(command, func() error { return client.Resume(ctx, token, id, key) })
+			return true
+		}
 		if command == "cancel" {
-			c.launch(command, func() error { return c.cancelUpload(ctx, client, token, id) })
+			c.launch(command, func() error { return c.cancelOperation(ctx, client, token, id) })
 			return true
 		}
 		c.start(command, func() error {
@@ -227,7 +240,7 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			if err != nil {
 				return err
 			}
-			c.print("%s %s %s %d байт\n", id, o.Status, o.Name, o.Size)
+			c.print("[%s] %s %s %s %d байт\n", o.Type, id, o.Status, o.Name, o.Size)
 			return nil
 		})
 	case "list":
@@ -344,7 +357,7 @@ func (c *console) print(format string, args ...any) {
 	fmt.Fprintf(c.output, format, args...)
 }
 
-func (c *console) cancelUpload(ctx context.Context, client *fileclient.Client, token, id string) error {
+func (c *console) cancelOperation(ctx context.Context, client *fileclient.Client, token, id string) error {
 	req, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
 	o, err := client.Operation(req, token, id, true)
@@ -352,7 +365,7 @@ func (c *console) cancelUpload(ctx context.Context, client *fileclient.Client, t
 		c.print("%s: результат отмены неизвестен, проверьте status после входа.\n", id)
 		return err
 	}
-	c.print("%s: %s\n", id, o.Status)
+	c.print("[%s] %s: %s\n", o.Type, id, o.Status)
 	return nil
 }
 

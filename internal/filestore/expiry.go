@@ -8,7 +8,7 @@ import (
 	"coursework/internal/fileapi"
 )
 
-const pendingTTL = 1 * time.Minute
+const pendingTTL = 24 * time.Hour
 
 var ErrExpired = errors.New("operation expired")
 

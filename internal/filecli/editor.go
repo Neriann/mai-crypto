@@ -29,12 +29,16 @@ func (u *terminal) field() string {
 	if u.form == "" {
 		return ""
 	}
+	if u.resumeAlgorithm != "" {
+		return "Ключ hex"
+	}
 	return fields[u.form][len(u.values)]
 }
 func (u *terminal) secret() bool      { return u.field() == "Пароль" || u.field() == "Ключ hex" }
 func (u *terminal) setInput(s string) { clear(u.input); u.input = []rune(s); u.cursor = len(u.input) }
 func (u *terminal) reset() {
 	u.setInput("")
+	u.resumeAlgorithm = ""
 	u.form = ""
 	u.values = nil
 	u.hint = ""
@@ -234,7 +238,7 @@ func (u *terminal) submit(v string) {
 		}
 	case "Ключ hex":
 		_, e := hex.DecodeString(v)
-		if e != nil || len(v) != 32 && !(u.values[2] == "magenta" && (len(v) == 48 || len(v) == 64)) {
+		if e != nil || len(v) != 32 && !(u.keyAlgorithm() == "magenta" && (len(v) == 48 || len(v) == 64)) {
 			u.hint = u.keyHint()
 			return
 		}
@@ -279,14 +283,17 @@ func (u *terminal) submit(v string) {
 		}
 	}
 	u.values = append(u.values, v)
-	if len(u.values) == len(fields[u.form]) {
+	if u.form == "resume" && len(u.values) == 1 {
+		u.resumeAlgorithm = u.client.DownloadAlgorithm(u.token, v)
+	}
+	if len(u.values) == u.steps() {
 		cmd, args := u.form, u.values
 		u.reset()
 		u.start(cmd, args)
 	}
 }
 func (u *terminal) keyHint() string {
-	if u.values[2] == "magenta" {
+	if u.keyAlgorithm() == "magenta" {
 		return "MAGENTA · 32, 48 или 64 hex-цифры"
 	}
 	return "MacGuffin · 32 hex-цифры"
@@ -306,7 +313,20 @@ const terminalHelp = `
 ЗАДАЧИ
   operations История и локальные ID
   status     Проверить ID
-  resume     Повторить отправку по ID
-  cancel     Остановить задачу или отменить загрузку по ID
+  resume     Повторить отправку или скачивание по ID
+  cancel     Остановить задачу или отменить операцию по ID
   wait       Уведомить в фоне
   sync       Дождаться в этом окне`
+
+func (u *terminal) steps() int {
+	if u.resumeAlgorithm != "" {
+		return 2
+	}
+	return len(fields[u.form])
+}
+func (u *terminal) keyAlgorithm() string {
+	if u.resumeAlgorithm != "" {
+		return strings.ToLower(u.resumeAlgorithm)
+	}
+	return u.values[2]
+}

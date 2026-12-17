@@ -288,3 +288,37 @@ func TestEscapeAtEveryPrompt(t *testing.T) {
 		t.Fatal("file name reserved")
 	}
 }
+
+func TestOperationTagsAndResumeSecret(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	s.SetSize(80, 24)
+	u.note(success, "История\n[upload] A\n[download] B")
+	u.form = "resume"
+	u.resumeAlgorithm = "macguffin"
+	u.values = []string{strings.Repeat("b", 32)}
+	typeText(u, "0123456789abcdef")
+	u.draw(s, time.Now())
+	text := display(s)
+	if strings.Contains(text, "01234567") || !strings.Contains(text, "[download] B") || !strings.Contains(text, "[upload] A") {
+		t.Fatal(text)
+	}
+	styles := map[tcell.Style]bool{}
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 80; x++ {
+			ch, _, style, _ := s.GetContent(x, y)
+			if ch == '[' {
+				next, _, _, _ := s.GetContent(x+1, y)
+				if next == 'u' || next == 'd' {
+					styles[style] = true
+				}
+			}
+		}
+	}
+	if len(styles) != 2 {
+		t.Fatal(styles)
+	}
+	press(u, tcell.KeyEsc)
+	if u.resumeAlgorithm != "" || len(u.input) != 0 {
+		t.Fatal("resume form retained")
+	}
+}

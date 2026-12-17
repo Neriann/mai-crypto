@@ -65,6 +65,7 @@ type terminal struct {
 	wrapWidth, lastEntry int
 	mono, paste          bool
 	form                 string
+	resumeAlgorithm      string
 	values               []string
 	input                []rune
 	cursor, index        int
@@ -134,7 +135,7 @@ func operation(ctx context.Context, c *fileclient.Client, t *task, token, id str
 		defer stop()
 	}
 	o, e := c.Operation(ctx, token, id, cancel)
-	r := outcome{job: t, name: o.Name, err: e, text: fmt.Sprintf("%s · %s · %d Б", id, o.Status, o.Size)}
+	r := outcome{job: t, name: o.Name, err: e, text: fmt.Sprintf("[%s] %s · %s · %d Б", o.Type, id, o.Status, o.Size)}
 	if e != nil {
 		r.kind = warning
 		if cancel {
@@ -142,6 +143,9 @@ func operation(ctx context.Context, c *fileclient.Client, t *task, token, id str
 		} else {
 			r.text = "результат неизвестен · " + id
 		}
+	} else if o.Status == fileapi.Expired {
+		r.kind = warning
+		r.text += " · срок действия истёк"
 	} else if o.Status == fileapi.Cancelled {
 		r.kind = warning
 	} else if o.Status == fileapi.Pending {
@@ -168,7 +172,16 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 	case "delete":
 		r.err = c.Delete(ctx, token, a[0])
 	case "resume":
-		r.err = c.Resume(ctx, token, a[0])
+		if len(a) == 2 {
+			key, e := hex.DecodeString(a[1])
+			if e != nil {
+				r.err = errors.New("неверный формат ключа")
+				break
+			}
+			r.err = c.Resume(ctx, token, a[0], key)
+		} else {
+			r.err = c.Resume(ctx, token, a[0])
+		}
 	case "status", "cancel":
 		return operation(ctx, c, t, token, a[0], t.command == "cancel")
 	case "upload", "download":
@@ -193,19 +206,19 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 			r.text = fmt.Sprintf("файлов: %d%s", len(files), lines.String())
 		}
 	case "operations":
+		list, remoteErr := c.Operations(ctx, token)
 		ids, e := c.Local(token)
 		if e != nil {
 			r.err = e
 			break
 		}
-		list, e := c.Operations(ctx, token)
-		r.err = e
+		r.err = remoteErr
 		var lines strings.Builder
 		fmt.Fprintf(&lines, "локальные ID: %v", ids)
 		// The journal opens at its bottom. Keep the newest server entries visible.
 		slices.Reverse(list)
 		for _, o := range list {
-			fmt.Fprintf(&lines, "\n#%d  %s  %s  %s  %d Б", t.id, o.Name, o.Status, o.ID, o.Size)
+			fmt.Fprintf(&lines, "\n[%s] #%d  %s  %s  %s  %d Б", o.Type, t.id, o.Name, o.Status, o.ID, o.Size)
 		}
 		r.text = lines.String()
 	}
@@ -249,7 +262,7 @@ func (u *terminal) finish(r outcome) {
 	if r.text == "" {
 		r.text = "готово"
 		if op := t.progress.Operation(); op.ID != "" {
-			r.text = "completed · " + op.ID
+			r.text = "[" + op.Type + "] completed · " + op.ID
 		}
 	}
 	mark := map[tone]string{success: "✓", failure: "× Ошибка", warning: "!", accent: "…"}[r.kind]
