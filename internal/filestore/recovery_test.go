@@ -25,43 +25,74 @@ func openTest(t *testing.T, dir string) *Store {
 	t.Cleanup(func() { s.Close() })
 	return s
 }
-func TestLegacyAtomic(t *testing.T) {
+func TestFreshSchemaAndReopen(t *testing.T) {
 	dir := t.TempDir()
-	must(t, os.Mkdir(dir+"/accounts", 0700))
-	record := bytes.Repeat([]byte{7}, 48)
-	must(t, os.WriteFile(dir+"/accounts/alice", record, 0600))
-	must(t, os.WriteFile(dir+"/accounts/bob", record[:3], 0600))
-	if s, e := Open(dir); e == nil {
-		s.Close()
-		t.Fatal("corrupt migration accepted")
-	}
-	must(t, os.WriteFile(dir+"/accounts/bob", record, 0600))
 	s := openTest(t, dir)
-	for _, user := range []string{"alice", "bob"} {
-		data, e := s.Account(user)
-		must(t, e)
-		if !bytes.Equal(data, record) {
-			t.Fatal(user)
-		}
-		src, e := os.ReadFile(dir + "/accounts/" + user)
-		must(t, e)
-		if !bytes.Equal(src, data) {
-			t.Fatal("source changed")
-		}
+	var version int
+	must(t, s.db.QueryRow("PRAGMA user_version").Scan(&version))
+	if version != schemaVersion {
+		t.Fatalf("schema revision = %d", version)
 	}
+	var tables, indexes int
+	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables))
+	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_names','pending_expiry','current_refresh')").Scan(&indexes))
+	if tables != 5 || indexes != 3 {
+		t.Fatalf("tables=%d indexes=%d", tables, indexes)
+	}
+	record := bytes.Repeat([]byte{7}, 48)
+	must(t, s.SaveAccount("alice", record))
+	key, e := os.ReadFile(dir + "/rotation.key")
+	must(t, e)
 	must(t, s.Close())
 	s = openTest(t, dir)
-	var count int
-	must(t, s.db.QueryRow("SELECT count(*) FROM users").Scan(&count))
-	if count != 2 {
-		t.Fatal(count)
+	data, e := s.Account("alice")
+	must(t, e)
+	nextKey, e := os.ReadFile(dir + "/rotation.key")
+	must(t, e)
+	if !bytes.Equal(data, record) || !bytes.Equal(key, nextKey) {
+		t.Fatal("restart changed account or key")
 	}
 	must(t, s.Close())
-	must(t, os.WriteFile(dir+"/rotation.key", make([]byte, 32), 0600))
-	if s, e := Open(dir); e == nil {
+	key[0] ^= 1
+	must(t, os.WriteFile(dir+"/rotation.key", key, 0600))
+	refuseStartup(t, dir, "rotation.key mismatch")
+}
+func refuseStartup(t *testing.T, dir, message string) {
+	t.Helper()
+	s, e := Open(dir)
+	if e == nil {
 		s.Close()
-		t.Fatal("key substitution accepted")
+		t.Fatal("unexpected successful startup")
 	}
+	if !strings.Contains(e.Error(), message) {
+		t.Fatal(e)
+	}
+}
+func TestRefusesLegacyWithoutReset(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir)
+	must(t, s.SaveAccount("alice", make([]byte, 48)))
+	_, e := s.db.Exec("PRAGMA user_version=3")
+	must(t, e)
+	must(t, s.Close())
+	oldDB, e := os.ReadFile(dir + "/state.db")
+	must(t, e)
+	refuseStartup(t, dir, "fresh -data directory")
+	gotDB, e := os.ReadFile(dir + "/state.db")
+	must(t, e)
+	if !bytes.Equal(oldDB, gotDB) {
+		t.Fatal("unsupported database changed")
+	}
+
+	dir = t.TempDir()
+	must(t, os.Mkdir(dir+"/accounts", 0700))
+	must(t, os.WriteFile(dir+"/accounts/alice", make([]byte, 48), 0600))
+	refuseStartup(t, dir, "fresh -data directory")
+	if _, e = os.Stat(dir + "/state.db"); !os.IsNotExist(e) {
+		t.Fatalf("legacy layout initialized: %v", e)
+	}
+	_, e = os.Stat(dir + "/accounts/alice")
+	must(t, e)
 }
 func TestRotationRestart(t *testing.T) {
 	dir := t.TempDir()

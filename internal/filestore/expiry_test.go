@@ -112,24 +112,23 @@ func TestExpiryDuringTransfers(t *testing.T) {
 	must(t, s.expirePending())
 	expectState(t, s, c, "completed")
 }
-func TestExpiryMigrationRestart(t *testing.T) {
+func TestExpiryRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	id := strings.Repeat("a", 32)
 	must(t, s.RegisterUpload("u", id, "file"))
-	_, e := s.db.Exec("DROP INDEX pending_expiry; ALTER TABLE operations DROP COLUMN created_at; ALTER TABLE operations DROP COLUMN updated_at; PRAGMA user_version=2")
-	must(t, e)
+	var beforeCreated, beforeUpdated int64
+	must(t, s.db.QueryRow("SELECT created_at,updated_at FROM operations").Scan(&beforeCreated, &beforeUpdated))
 	must(t, s.Close())
-	before := time.Now().UnixNano()
 	s = openTest(t, dir)
 	var created, updated int64
 	must(t, s.db.QueryRow("SELECT created_at,updated_at FROM operations").Scan(&created, &updated))
-	if created < before || updated != created {
+	if created != beforeCreated || updated != beforeUpdated {
 		t.Fatal(created, updated)
 	}
 	expectState(t, s, id, "pending")
-	_, e = s.db.Exec("UPDATE operations SET updated_at=?", time.Now().Add(-25*time.Hour).UnixNano())
+	_, e := s.db.Exec("UPDATE operations SET updated_at=?", time.Now().Add(-25*time.Hour).UnixNano())
 	must(t, e)
 	must(t, s.Close())
 	s = openTest(t, dir)

@@ -18,21 +18,19 @@
 | `sessions` | Владелец сессии, хеш access-токена, сроки действия и состояние отзыва. |
 | `refresh_tokens` | Хеши refresh-токенов, принадлежность сессии, сроки действия и история ротации. |
 | `operations` | ID операции, владелец, параметры, статус и сохранённый результат. |
+| `protection` | Контрольная сумма ключа ротации. |
 
-Схема версии 3 находится в `internal/filestore/db.go`. Миграция с версии 1
-в транзакции добавляет `kind`, `source` и `claim`. Старые операции получают
-тип `upload` с сохранением ID, результата и статуса. Переход с версии 2
-добавляет `created_at` и `updated_at` (время Unix в наносекундах)
-и частичный индекс по времени для `pending` без разрешения на публикацию.
-Для старых записей обе даты получают время миграции, поскольку реальная
-дата создания неизвестна. Так незавершённым операциям даются полные
-24 часа. Последующие запуски даты не сбрасывают. Используются
-`PRAGMA user_version`, внешние ключи, `synchronous=FULL`, secure_delete,
-один SQL-коннект и транзакции IMMEDIATE. Каталог защищён эксклюзивным
-flock от второго сервера. При переходе с версии 0 вместе со схемой
-импортируются прежние 48-байтные записи (16 байт соли и 32 байта хеша).
-Неизвестный формат или ошибка откатывают миграцию. Временные .tmp-* пропускаются,
-исходники сохраняются, после фиксации версии повторного импорта нет.
+Единая схема `internal/filestore/init.sql` создаёт полную структуру
+новой базы и фиксирует `PRAGMA user_version=4`. Штамп версии нужен только
+для проверки совместимости; последовательных миграций и импорта нет.
+Таблица операций сразу содержит тип, данные публикации, даты создания и
+обновления (время Unix в наносекундах) и частичный индекс для `pending`
+без разрешения на публикацию. После первого запуска сервер повторно
+открывает базу и проверяет ключ ротации, не меняя схему и данные.
+Для перехода со старой версии нужен отдельный пустой каталог `-data`;
+старые файлы и БД автоматически не удаляются. Используются внешние ключи,
+`synchronous=FULL`, `secure_delete`, один SQL-коннект и транзакции IMMEDIATE.
+Каталог защищён эксклюзивным flock от второго сервера.
 История операций и хешей поколений пока хранится бессрочно.
 
 ## Сессии и токены
@@ -324,7 +322,7 @@ SSE не требуется для надёжности. Его можно до�
    нельзя. Параметры шифрования входят в контейнер. Для совместимости с
    прежними клиентами PUT без предварительной регистрации создаёт pending
    до чтения тела. Обновлённому клиенту нужен сервер с поддержкой POST.
-   Схема БД версии 1 уже допускает пустой хеш, миграция не требуется.
+   Схема БД допускает пустой хеш до первой попытки отправки.
 
 Каждая попытка пишет свой
 .body-* и проверяет хеш, включая повтор завершённой операции. В критической
@@ -395,7 +393,7 @@ ID обращается к серверу напрямую. При выборе 
 
 | Условие | Проверки в репозитории |
 | --- | --- |
-| Миграция без потери записей, отказ при неверном ключе | TestLegacyAtomic, TestMigratedLoginAndRefresh |
+| Чистая инициализация, повторный запуск, отказ при старой схеме или подмене ключа | TestFreshSchemaAndReopen, TestRefusesLegacyWithoutReset, TestFreshLoginAndRefresh |
 | Неизменные сроки после перезапуска, одна пара для параллельных refresh, приоритет отзыва | TestRotationRestart, TestReplayRevokes, TestOneRotation, TestLogoutRevokesOnlyCurrentSession |
 | Регистрация до шифрования, потеря ответа POST, отказ второго HEAD, новый вход и повтор исходного контейнера | TestRegistrationBeforeEncryption, scripts/demo-pending.sh encrypt |
 | Конфликты параметров и данных, конкурирующие PUT и отмена | TestIntentBinding, TestParallelPublishAndCancel, TestCancelDuringPreparation |
@@ -403,8 +401,8 @@ ID обращается к серверу напрямую. При выборе 
 | Выход с ожиданием, отказом и отменой, недоступность сервера | TestLogoutWait, TestLogoutUploadOrder, TestTerminalTransfers |
 | HMAC, очистка после сбоя, активный процесс, скачивание с нуля и защита назначения | TestLargeFileLifecycle, TestAbandonedWorkspace, TestDownloadRestart, TestDownloadChecksDestinationBeforeTransferAndDecryption |
 | Счётчики, Content-Length, конкурентный ввод, wait, sync, текстовый режим | TestProgressPhases, TestDownloadLength, TestTerminalTransfers, TestConsoleWaitAllowsConcurrentCommands, TestTextFallbackAndSignal |
-| Срок pending, миграция, перезапуск, параллельные передачи и локальная очистка | TestPendingDeadline, TestExpiryDuringTransfers, TestExpiryMigrationRestart, TestExpiredClientRecords |
-| Потоковый приём, отмена из другой сессии, миграция, восстановление публикации и повтор после входа | TestReceiveFragments, TestDownloadStreamingCancel, TestDownloadDisconnectAfterFirstBatch, TestCancelOtherSessionDownload, TestMigrationAndDownloadClaim, TestDownloadPublicationRecovery, TestDownloadResumeAfterLogin, TestOperationTagsAndResumeSecret |
+| Срок pending, перезапуск, параллельные передачи и локальная очистка | TestPendingDeadline, TestExpiryDuringTransfers, TestExpiryRestart, TestExpiredClientRecords |
+| Потоковый приём, отмена из другой сессии, перезапуск, восстановление публикации и повтор после входа | TestReceiveFragments, TestDownloadStreamingCancel, TestDownloadDisconnectAfterFirstBatch, TestCancelOtherSessionDownload, TestDownloadClaimRestart, TestDownloadPublicationRecovery, TestDownloadResumeAfterLogin, TestOperationTagsAndResumeSecret |
 
 Проверки восстановления моделируют промежуточные состояния на диске и
 остановку процесса. Физическое отключение питания они не моделируют.

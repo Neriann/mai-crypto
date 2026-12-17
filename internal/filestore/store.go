@@ -59,12 +59,6 @@ func Open(directory string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"accounts", "files"} {
-		if err := root.MkdirAll(name, 0700); err != nil {
-			root.Close()
-			return nil, err
-		}
-	}
 	s := &Store{root: root, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
 	if err := s.init(directory); err != nil {
 		s.Close()
@@ -147,10 +141,10 @@ func (s *Store) List(login string) ([]fileapi.File, error) {
 	if len(files) == 0 {
 		return files, nil
 	}
-	// Legacy rows were assigned identical timestamps at migration. Keep the
-	// file mtime for these and for files newer than the last recorded upload.
+	// Keep the file mtime for files without a matching upload or newer than
+	// the last recorded upload.
 	rows, err := s.db.Query(`SELECT name,size,MAX(updated_at) FROM operations
- WHERE login=? AND kind='upload' AND status='completed' AND updated_at>created_at GROUP BY name`, login)
+ WHERE login=? AND kind='upload' AND status='completed' GROUP BY name`, login)
 	if err != nil {
 		return nil, err
 	}

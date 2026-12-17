@@ -6,14 +6,12 @@ import (
 	"testing"
 )
 
-func TestMigrationAndDownloadClaim(t *testing.T) {
+func TestDownloadClaimRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	old, id, ticket, sum := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 64)
 	must(t, s.RegisterUpload("u", old, "file"))
-	_, e := s.db.Exec("DROP INDEX pending_expiry; ALTER TABLE operations DROP COLUMN created_at; ALTER TABLE operations DROP COLUMN updated_at; ALTER TABLE operations DROP COLUMN kind; ALTER TABLE operations DROP COLUMN source; ALTER TABLE operations DROP COLUMN claim; PRAGMA user_version=1")
-	must(t, e)
 	must(t, s.Close())
 	s = openTest(t, dir)
 	o, e := s.Operation("u", old, false)

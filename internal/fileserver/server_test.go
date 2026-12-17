@@ -237,16 +237,8 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 	}
 }
 
-func TestMigratedLoginAndRefresh(t *testing.T) {
+func TestFreshLoginAndRefresh(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(dir+"/accounts", 0700); err != nil {
-		t.Fatal(err)
-	}
-	salt := bytes.Repeat([]byte{1}, 16)
-	record := append(salt, passwordHash(password, salt)...)
-	if err := os.WriteFile(dir+"/accounts/legacy", record, 0600); err != nil {
-		t.Fatal(err)
-	}
 	store, err := filestore.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +247,10 @@ func TestMigratedLoginAndRefresh(t *testing.T) {
 	server := httptest.NewServer(New(store))
 	defer server.Close()
 	client := connect(t, server)
-	token := login(t, client, "legacy")
+	if err = client.Register(t.Context(), "fresh", password); err != nil {
+		t.Fatal(err)
+	}
+	token := login(t, client, "fresh")
 	db, err := sql.Open("sqlite3", dir+"/state.db")
 	if err != nil {
 		t.Fatal(err)

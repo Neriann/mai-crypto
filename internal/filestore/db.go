@@ -7,28 +7,23 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
 
-const schema = `
-CREATE TABLE users(login TEXT PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE sessions(id INTEGER PRIMARY KEY,login TEXT REFERENCES users(login),access BLOB UNIQUE,expires INTEGER,deadline INTEGER,revoked INTEGER DEFAULT 0);
-CREATE TABLE refresh_tokens(hash BLOB PRIMARY KEY,sid INTEGER REFERENCES sessions(id),generation INTEGER,until_ns INTEGER,pair BLOB,UNIQUE(sid,generation));
-CREATE UNIQUE INDEX current_refresh ON refresh_tokens(sid) WHERE until_ns IS NULL;
-CREATE TABLE operations(login TEXT REFERENCES users(login),id TEXT,name TEXT,digest TEXT,status TEXT,size INTEGER DEFAULT 0,PRIMARY KEY(login,id));
-CREATE INDEX pending_names ON operations(login,name) WHERE status='pending';
-CREATE TABLE protection(checksum BLOB);
-PRAGMA user_version=1;`
+const schemaVersion = 4
+
+//go:embed init.sql
+var schema string
 
 func (s *Store) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
@@ -54,6 +49,22 @@ func (s *Store) syncDir(dir string) error {
 	defer f.Close()
 	return f.Sync()
 }
+func (s *Store) checkFreshLayout() error {
+	if _, err := s.root.Lstat("accounts"); err == nil {
+		return errors.New("legacy accounts directory; start the server with a fresh -data directory")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	files, err := fs.ReadDir(s.root.FS(), "files")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if len(files) != 0 {
+		return errors.New("file storage already populated; start the server with a fresh -data directory")
+	}
+	return nil
+}
+
 func (s *Store) init(dir string) error {
 	var err error
 	s.lock, err = s.root.OpenFile(".lock", os.O_CREATE|os.O_RDWR, 0600)
@@ -65,6 +76,13 @@ func (s *Store) init(dir string) error {
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
+		return err
+	}
+	if _, err = s.root.Lstat("state.db"); errors.Is(err, fs.ErrNotExist) {
+		if err = s.checkFreshLayout(); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	dbFile, err := s.root.OpenFile("state.db", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
@@ -80,7 +98,10 @@ func (s *Store) init(dir string) error {
 		return err
 	}
 	s.db.SetMaxOpenConns(1)
-	if err = s.migrate(); err != nil {
+	if err = s.initSchema(); err != nil {
+		return err
+	}
+	if err = s.root.MkdirAll("files", 0700); err != nil {
 		return err
 	}
 	if err = s.recoverFiles(); err != nil {
@@ -111,7 +132,7 @@ func (s *Store) purge() error {
 	_, err := s.db.Exec("UPDATE refresh_tokens SET pair=NULL WHERE pair IS NOT NULL AND until_ns<=?", time.Now().UnixNano())
 	return err
 }
-func (s *Store) migrate() error {
+func (s *Store) initSchema() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -121,8 +142,20 @@ func (s *Store) migrate() error {
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version < 0 || version > 3 {
-		return fmt.Errorf("unsupported schema %d", version)
+	if version != 0 && version != schemaVersion {
+		return fmt.Errorf("unsupported database schema %d; start the server with a fresh -data directory (existing data was not reset)", version)
+	}
+	if version == 0 {
+		var objects int
+		if err = tx.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
+			return err
+		}
+		if objects != 0 {
+			return errors.New("unrecognized database; start the server with a fresh -data directory")
+		}
+		if err = s.checkFreshLayout(); err != nil {
+			return err
+		}
 	}
 	key, err := s.root.ReadFile("rotation.key")
 	if version == 0 && errors.Is(err, fs.ErrNotExist) {
@@ -159,26 +192,6 @@ func (s *Store) migrate() error {
 		if _, err = tx.Exec("INSERT INTO protection VALUES(?)", check[:]); err != nil {
 			return err
 		}
-		entries, e := fs.ReadDir(s.root.FS(), "accounts")
-		if e != nil {
-			return e
-		}
-		for _, entry := range entries {
-			login := entry.Name()
-			if strings.HasPrefix(login, ".tmp-") {
-				continue
-			}
-			if !ValidLogin(login) || !entry.Type().IsRegular() {
-				return fmt.Errorf("invalid legacy account %q", login)
-			}
-			record, e := s.root.ReadFile("accounts/" + login)
-			if e != nil || len(record) != 48 {
-				return fmt.Errorf("invalid account record %q", login)
-			}
-			if _, e = tx.Exec("INSERT INTO users VALUES(?,?)", login, record); e != nil {
-				return e
-			}
-		}
 	} else {
 		var expected []byte
 		if err = tx.QueryRow("SELECT checksum FROM protection").Scan(&expected); err != nil {
@@ -186,26 +199,6 @@ func (s *Store) migrate() error {
 		}
 		if !bytes.Equal(expected, check[:]) {
 			return errors.New("rotation.key mismatch")
-		}
-	}
-	if version < 2 {
-		if _, err = tx.Exec(`
- ALTER TABLE operations ADD COLUMN kind TEXT NOT NULL DEFAULT 'upload' CHECK(kind IN ('upload','download'));
- ALTER TABLE operations ADD COLUMN source TEXT NOT NULL DEFAULT '';
- ALTER TABLE operations ADD COLUMN claim TEXT NOT NULL DEFAULT '';
- PRAGMA user_version=2;`); err != nil {
-			return err
-		}
-	}
-	if version < 3 {
-		now := s.now().UnixNano()
-		if _, err = tx.Exec(`
- ALTER TABLE operations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
- ALTER TABLE operations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
- UPDATE operations SET created_at=?,updated_at=?;
- CREATE INDEX pending_expiry ON operations(updated_at) WHERE status='pending' AND claim='';
- PRAGMA user_version=3;`, now, now); err != nil {
-			return err
 		}
 	}
 	if err = s.syncDir("."); err != nil {
