@@ -86,6 +86,10 @@ func (s *Store) init(dir string) error {
 	if err = s.recoverFiles(); err != nil {
 		return err
 	}
+	if err = s.expirePending(); err != nil {
+		return err
+	}
+	s.wg.Go(s.expiryLoop)
 	if err = s.purge(); err != nil {
 		return err
 	}
@@ -117,7 +121,7 @@ func (s *Store) migrate() error {
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 0 && version != 1 {
+	if version < 0 || version > 3 {
 		return fmt.Errorf("unsupported schema %d", version)
 	}
 	key, err := s.root.ReadFile("rotation.key")
@@ -182,6 +186,26 @@ func (s *Store) migrate() error {
 		}
 		if !bytes.Equal(expected, check[:]) {
 			return errors.New("rotation.key mismatch")
+		}
+	}
+	if version < 2 {
+		if _, err = tx.Exec(`
+ ALTER TABLE operations ADD COLUMN kind TEXT NOT NULL DEFAULT 'upload' CHECK(kind IN ('upload','download'));
+ ALTER TABLE operations ADD COLUMN source TEXT NOT NULL DEFAULT '';
+ ALTER TABLE operations ADD COLUMN claim TEXT NOT NULL DEFAULT '';
+ PRAGMA user_version=2;`); err != nil {
+			return err
+		}
+	}
+	if version < 3 {
+		now := s.now().UnixNano()
+		if _, err = tx.Exec(`
+ ALTER TABLE operations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE operations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+ UPDATE operations SET created_at=?,updated_at=?;
+ CREATE INDEX pending_expiry ON operations(updated_at) WHERE status='pending' AND claim='';
+ PRAGMA user_version=3;`, now, now); err != nil {
+			return err
 		}
 	}
 	if err = s.syncDir("."); err != nil {

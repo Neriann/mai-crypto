@@ -164,7 +164,7 @@ func TestPublicationRecovery(t *testing.T) {
 	sum := fmt.Sprintf("%x", sha256.Sum256(data))
 	for i, name := range []string{"linked", "foreign", "partial", "absent"} {
 		id := fmt.Sprintf("%032x", i)
-		_, e := s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES('u',?,?,?,'pending')", id, name, sum)
+		_, e := s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES('u',?,?,?,'pending',?,?)", id, name, sum, s.now().UnixNano(), s.now().UnixNano())
 		must(t, e)
 		stage := dir + "/" + witness("u", id)
 		final := dir + "/files/u/" + name

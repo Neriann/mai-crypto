@@ -11,9 +11,7 @@ import (
 	"coursework/internal/filestore"
 )
 
-type Server struct {
-	store *filestore.Store
-}
+type Server struct{ store *filestore.Store }
 
 func New(store *filestore.Store) http.Handler {
 	s := &Server{store: store}
@@ -26,9 +24,10 @@ func New(store *filestore.Store) http.Handler {
 	})
 	mux.HandleFunc("POST "+fileapi.Logout, s.logout)
 	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, "", bearer(r)) })
-	mux.HandleFunc("POST "+fileapi.Operations, s.withLogin(s.registerUpload))
+	mux.HandleFunc("POST "+fileapi.Operations, s.withLogin(s.registerOperation))
 	mux.HandleFunc("GET "+fileapi.Operations, s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Operations+"/{id}", s.withLogin(s.operations))
+	mux.HandleFunc("POST "+fileapi.Operations+"/{id}/publication/{action}", s.withLogin(s.publishDownload))
 	mux.HandleFunc("POST "+fileapi.Operations+"/{id}/cancel", s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Files, s.withLogin(s.list))
 	mux.HandleFunc("PUT "+fileapi.Files+"/{name}", s.withLogin(s.save))
@@ -77,7 +76,7 @@ func (s *Server) operations(w http.ResponseWriter, r *http.Request, user string)
 	var v any
 	var err error
 	if id := r.PathValue("id"); id != "" {
-		v, err = s.store.Operation(user, id, r.Method == "POST")
+		v, err = s.store.OperationWithType(user, id, r.Method == "POST", r.URL.Query().Get("type"))
 	} else {
 		v, err = s.store.Operations(user)
 	}
@@ -98,7 +97,7 @@ func (s *Server) stat(w http.ResponseWriter, r *http.Request, login string) {
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) {
-	file, err := s.store.OpenFile(login, r.PathValue("name"))
+	file, err := s.store.OpenDownload(login, r.Header.Get("Operation-ID"), r.PathValue("name"))
 	if err != nil {
 		storeError(w, err)
 		return
@@ -111,7 +110,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if _, err := io.CopyBuffer(w, file, make([]byte, 64*1024)); err != nil {
+	if _, err := io.CopyBuffer(w, struct{ io.Reader }{file}, make([]byte, 64*1024)); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -128,6 +127,8 @@ func storeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, filestore.ErrName), errors.Is(err, filestore.ErrEmpty):
 		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, filestore.ErrExpired):
+		fail(w, http.StatusGone, err.Error())
 	case errors.Is(err, filestore.ErrConflict):
 		fail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, filestore.ErrNotFound):
@@ -148,17 +149,41 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	json.NewEncoder(w).Encode(value)
 }
 
-func (s *Server) registerUpload(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) registerOperation(w http.ResponseWriter, r *http.Request, user string) {
 	var intent fileapi.UploadIntent
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&intent) != nil || dec.Decode(new(any)) != io.EOF {
-		fail(w, http.StatusBadRequest, "invalid upload registration")
+		fail(w, http.StatusBadRequest, "invalid operation registration")
 		return
 	}
-	if err := s.store.RegisterUpload(user, intent.ID, intent.Name); err != nil {
+	var err error
+	switch intent.Type {
+	case "", fileapi.Upload:
+		err = s.store.RegisterUpload(user, intent.ID, intent.Name)
+	case fileapi.Download:
+		err = s.store.RegisterDownload(user, intent.ID, intent.Name)
+	default:
+		fail(w, 400, "invalid operation type")
+		return
+	}
+	if err != nil {
 		storeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) publishDownload(w http.ResponseWriter, r *http.Request, user string) {
+	var p fileapi.Publication
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&p) != nil {
+		fail(w, 400, "invalid publication")
+		return
+	}
+	o, e := s.store.PublishDownload(user, r.PathValue("id"), r.PathValue("action"), p.Ticket, p.Digest)
+	if e != nil {
+		storeError(w, e)
+		return
+	}
+	writeJSON(w, 200, o)
 }

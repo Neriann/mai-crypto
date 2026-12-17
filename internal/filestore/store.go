@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"coursework/internal/fileapi"
 )
@@ -37,15 +38,17 @@ func ValidName(name string) bool {
 }
 
 type Store struct {
-	closed atomic.Bool
-	root   *os.Root
-	db     *sql.DB
-	lock   *os.File
-	box    cipher.AEAD
-	mu     sync.Mutex
-	active map[string]map[string]*atomic.Bool
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	closed    atomic.Bool
+	root      *os.Root
+	db        *sql.DB
+	lock      *os.File
+	box       cipher.AEAD
+	mu        sync.Mutex
+	now       func() time.Time
+	downloads map[string]map[*os.File]bool
+	active    map[string]map[string]*atomic.Bool
+	stop      chan struct{}
+	wg        sync.WaitGroup
 }
 
 func Open(directory string) (*Store, error) {
@@ -62,7 +65,7 @@ func Open(directory string) (*Store, error) {
 			return nil, err
 		}
 	}
-	s := &Store{root: root, active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
+	s := &Store{root: root, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
 	if err := s.init(directory); err != nil {
 		s.Close()
 		return nil, err

@@ -18,35 +18,60 @@ var ValidID = regexp.MustCompile("^[0-9a-f]{32}$").MatchString
 var validDigest = regexp.MustCompile("^[0-9a-f]{64}$").MatchString
 
 func (s *Store) lookup(user, id string) (o fileapi.Operation, err error) {
+	var updated int64
+	var claim string
 	o.ID = id
-	err = s.db.QueryRow("SELECT name,digest,status,size FROM operations WHERE login=? AND id=?", user, id).Scan(&o.Name, &o.Digest, &o.Status, &o.Size)
+	err = s.db.QueryRow("SELECT kind,name,digest,status,size,updated_at,claim FROM operations WHERE login=? AND id=?", user, id).Scan(&o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &updated, &claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
+	}
+	if err == nil {
+		return s.expire(user, o, updated, claim)
 	}
 	return
 }
 func (s *Store) Operations(user string) ([]fileapi.Operation, error) {
-	rows, err := s.db.Query("SELECT id,name,digest,status,size FROM operations WHERE login=? ORDER BY rowid DESC", user)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listOperations(user, true)
+}
+func (s *Store) listOperations(user string, checkExpiry bool) ([]fileapi.Operation, error) {
+	rows, err := s.db.Query("SELECT id,kind,name,digest,status,size,updated_at,claim FROM operations WHERE login=? ORDER BY rowid DESC", user)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	list := []fileapi.Operation{}
+	var due []int
+	cutoff := s.now().Add(-pendingTTL).UnixNano()
 	for rows.Next() {
 		var o fileapi.Operation
-		if err = rows.Scan(&o.ID, &o.Name, &o.Digest, &o.Status, &o.Size); err != nil {
+		var updated int64
+		var claim string
+		if err = rows.Scan(&o.ID, &o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &updated, &claim); err != nil {
 			return nil, err
+		}
+		if checkExpiry && o.Status == fileapi.Pending && updated <= cutoff && claim == "" {
+			due = append(due, len(list))
 		}
 		list = append(list, o)
 	}
-	return list, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, i := range due {
+		if list[i], err = s.lookup(user, list[i].ID); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
 }
 func witness(user, id string) string { return "files/" + user + "/.op-" + id }
 func (s *Store) complete(user string, o fileapi.Operation, n int64) error {
 	if err := s.syncDir("files/" + user); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec("UPDATE operations SET status='completed',size=? WHERE login=? AND id=?", n, user, o.ID); err != nil {
+	if _, err := s.db.Exec("UPDATE operations SET status='completed',size=?,updated_at=? WHERE login=? AND id=?", n, s.now().UnixNano(), user, o.ID); err != nil {
 		return err
 	}
 	return s.root.Remove(witness(user, o.ID))
@@ -86,12 +111,12 @@ func (s *Store) reconcile(user string, o fileapi.Operation) error {
 	return s.complete(user, o, n)
 }
 func (s *Store) reconcileName(user, name string) error {
-	list, err := s.Operations(user)
+	list, err := s.listOperations(user, false)
 	if err != nil {
 		return err
 	}
 	for _, o := range list {
-		if o.Status == fileapi.Pending && (name == "" || o.Name == name) {
+		if o.Type == fileapi.Upload && o.Status == fileapi.Pending && (name == "" || o.Name == name) {
 			if err = s.reconcile(user, o); err != nil {
 				return err
 			}
@@ -128,6 +153,11 @@ func (s *Store) recoverFiles() error {
 	return nil
 }
 func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, error) {
+	return s.OperationWithType(user, id, cancel, "")
+}
+
+// kind only matters when cancellation beats the first registration.
+func (s *Store) OperationWithType(user, id string, cancel bool, kind string) (fileapi.Operation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !ValidID(id) || !ValidLogin(user) {
@@ -135,7 +165,14 @@ func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, erro
 	}
 	o, err := s.lookup(user, id)
 	if cancel && errors.Is(err, ErrNotFound) {
-		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES(?,?,'','','cancelled')", user, id)
+		if kind == "" {
+			kind = fileapi.Upload
+		}
+		if kind != fileapi.Upload && kind != fileapi.Download {
+			return o, ErrName
+		}
+		now := s.now().UnixNano()
+		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,kind,created_at,updated_at) VALUES(?,?,'','','cancelled',?,?,?)", user, id, kind, now, now)
 		if err != nil {
 			return o, err
 		}
@@ -144,11 +181,26 @@ func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, erro
 	if err != nil || o.Status != fileapi.Pending {
 		return o, err
 	}
+	if o.Type == fileapi.Download {
+		if cancel {
+			res, e := s.db.Exec("UPDATE operations SET status='cancelled',updated_at=? WHERE login=? AND id=? AND claim=''", s.now().UnixNano(), user, id)
+			if e != nil {
+				return o, e
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return o, ErrConflict
+			}
+			for f := range s.downloads[user+"/"+id] {
+				f.Close()
+			}
+		}
+		return s.lookup(user, id)
+	}
 	if err = s.reconcile(user, o); err != nil {
 		return o, err
 	}
 	if cancel {
-		if _, err = s.db.Exec("UPDATE operations SET status='cancelled' WHERE login=? AND id=? AND status='pending'", user, id); err != nil {
+		if _, err = s.db.Exec("UPDATE operations SET status='cancelled',updated_at=? WHERE login=? AND id=? AND status='pending'", s.now().UnixNano(), user, id); err != nil {
 			return o, err
 		}
 		for temp, stop := range s.active[user+"/"+id] {
@@ -171,10 +223,13 @@ func (s *Store) RegisterUpload(user, id, name string) error {
 	}
 	o, err := s.lookup(user, id)
 	if err == nil {
-		if o.Name != name || o.Status == fileapi.Cancelled {
+		if o.Status == fileapi.Expired {
+			return ErrExpired
+		}
+		if o.Type != fileapi.Upload || o.Name != name || o.Status == fileapi.Cancelled {
 			return ErrConflict
 		}
-		return nil
+		return s.touch(user, id)
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return err
@@ -184,7 +239,8 @@ func (s *Store) RegisterUpload(user, id, name string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES(?,?,?,'','pending')", user, id, name)
+	now := s.now().UnixNano()
+	_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES(?,?,?,'','pending',?,?)", user, id, name, now, now)
 	return err
 }
 
@@ -194,17 +250,27 @@ func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool)
 	if !ValidLogin(user) || !ValidName(name) || !ValidID(id) || !validDigest(sum) {
 		return nil, ErrName
 	}
-	if _, err := s.db.Exec(`INSERT INTO operations(login,id,name,digest,status)
- VALUES(?,?,?,?,'pending')
- ON CONFLICT(login,id) DO UPDATE SET digest=excluded.digest
- WHERE operations.status='pending' AND operations.name=excluded.name AND operations.digest=''`, user, id, name, sum); err != nil {
-		return nil, err
-	}
 	o, err := s.lookup(user, id)
+	if errors.Is(err, ErrNotFound) {
+		now := s.now().UnixNano()
+		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES(?,?,?,?,'pending',?,?)", user, id, name, sum, now, now)
+		if err == nil {
+			o, err = s.lookup(user, id)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	if o.Name != name || o.Digest != sum || o.Status == fileapi.Cancelled {
+	if o.Status == fileapi.Expired {
+		return nil, ErrExpired
+	}
+	if o.Type == fileapi.Upload && o.Name == name && o.Status == fileapi.Pending && (o.Digest == "" || o.Digest == sum) {
+		if _, err = s.db.Exec("UPDATE operations SET digest=?,updated_at=? WHERE login=? AND id=?", sum, s.now().UnixNano(), user, id); err != nil {
+			return nil, err
+		}
+		o.Digest = sum
+	}
+	if o.Type != fileapi.Upload || o.Name != name || o.Digest != sum || o.Status == fileapi.Cancelled {
 		return nil, ErrConflict
 	}
 	if o.Status == fileapi.Pending {
@@ -229,8 +295,7 @@ func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool)
 	s.active[key][temp] = stop
 	return f, nil
 }
-func (s *Store) Upload(user, id, name, sum string, body io.Reader) (fileapi.Operation, error) {
-	var o fileapi.Operation
+func (s *Store) Upload(user, id, name, sum string, body io.Reader) (o fileapi.Operation, err error) {
 	dir := "files/" + user
 	temp := dir + "/.body-" + randomToken()
 	var stop atomic.Bool
@@ -245,6 +310,9 @@ func (s *Store) Upload(user, id, name, sum string, body io.Reader) (fileapi.Oper
 		delete(s.active[key], temp)
 		if len(s.active[key]) == 0 {
 			delete(s.active, key)
+			if e := s.touch(user, id); e != nil {
+				err = errors.Join(err, e)
+			}
 		}
 		s.root.Remove(temp)
 	}()
