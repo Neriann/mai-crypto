@@ -23,8 +23,9 @@ type Error struct {
 }
 
 type File struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
+	AddedAt int64  `json:"added_at_ns,omitempty"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
 }
 
 const (
@@ -39,12 +40,14 @@ const (
 )
 
 type Operation struct {
-	Type   string `json:"type"`
-	ID     string `json:"operation_id"`
-	Name   string `json:"name"`
-	Digest string `json:"sha256"`
-	Status string `json:"status"`
-	Size   int64  `json:"size"`
+	CreatedAt int64  `json:"created_at_ns,omitempty"`
+	UpdatedAt int64  `json:"updated_at_ns,omitempty"`
+	Type      string `json:"type"`
+	ID        string `json:"operation_id"`
+	Name      string `json:"name"`
+	Digest    string `json:"sha256"`
+	Status    string `json:"status"`
+	Size      int64  `json:"size"`
 }
 
 type UploadIntent struct {

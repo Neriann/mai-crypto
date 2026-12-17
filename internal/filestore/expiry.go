@@ -63,9 +63,9 @@ func (s *Store) expirePending() error {
 	return result
 }
 
-func (s *Store) expire(user string, o fileapi.Operation, updated int64, claim string) (fileapi.Operation, error) {
+func (s *Store) expire(user string, o fileapi.Operation, claim string) (fileapi.Operation, error) {
 	key := user + "/" + o.ID
-	if o.Status != fileapi.Pending || claim != "" || len(s.active[key]) != 0 || len(s.downloads[key]) != 0 || updated > s.now().Add(-pendingTTL).UnixNano() {
+	if o.Status != fileapi.Pending || claim != "" || len(s.active[key]) != 0 || len(s.downloads[key]) != 0 || o.UpdatedAt > s.now().Add(-pendingTTL).UnixNano() {
 		return o, nil
 	}
 	// A link may have succeeded before SQLite committed the upload.
@@ -74,7 +74,8 @@ func (s *Store) expire(user string, o fileapi.Operation, updated int64, claim st
 			return o, e
 		}
 	}
-	res, e := s.db.Exec("UPDATE operations SET status='expired',updated_at=? WHERE login=? AND id=? AND status='pending' AND claim=''", s.now().UnixNano(), user, o.ID)
+	now := s.now().UnixNano()
+	res, e := s.db.Exec("UPDATE operations SET status='expired',updated_at=? WHERE login=? AND id=? AND status='pending' AND claim=''", now, user, o.ID)
 	if e != nil {
 		return o, e
 	}
@@ -86,5 +87,6 @@ func (s *Store) expire(user string, o fileapi.Operation, updated int64, claim st
 		return s.lookup(user, o.ID)
 	}
 	o.Status = fileapi.Expired
+	o.UpdatedAt = now
 	return o, nil
 }

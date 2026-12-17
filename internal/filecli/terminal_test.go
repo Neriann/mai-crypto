@@ -322,3 +322,65 @@ func TestOperationTagsAndResumeSecret(t *testing.T) {
 		t.Fatal("resume form retained")
 	}
 }
+
+func TestTimestampedListAndOperations(t *testing.T) {
+	created := time.Date(2026, 12, 16, 19, 3, 7, 0, time.Local).UnixNano()
+	finished := time.Date(2026, 12, 17, 8, 1, 2, 0, time.Local).UnixNano()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/files":
+			fmt.Fprintf(w, `[{"path":"one","added_at_ns":%d},{"path":"two","added_at_ns":%d}]`, created, finished)
+		case "/v1/operations":
+			fmt.Fprintf(w, `[{"type":"upload","status":"pending","name":"one","created_at_ns":%d,"updated_at_ns":%d},{"type":"download","status":"completed","name":"two","created_at_ns":%d,"updated_at_ns":%d}]`, created, finished, created, finished)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	u, s := testTerminal(t, server.URL)
+	u.token = "test"
+	for i, cmd := range []string{"list", "operations"} {
+		u.start(cmd, nil)
+		nextResult(t, u)
+		msg := u.log[len(u.log)-1].text
+		lines := strings.Split(msg, "\n")
+		if len(lines) != 3 || strings.Count(msg, "#") != 1 || !strings.Contains(lines[0], fmt.Sprintf("#%d %s", i+1, cmd)) {
+			t.Fatal(msg)
+		}
+		if !strings.Contains(lines[1], "two") || !strings.Contains(lines[2], "one") {
+			t.Fatalf("expected newest first: %s", msg)
+		}
+		for _, line := range lines[1:] {
+			if strings.Contains(line, "one") && !strings.Contains(line, "16.12.26 19:03:07") || strings.Contains(line, "two") && !strings.Contains(line, "17.12.26 08:01:02") {
+				t.Fatal(line)
+			}
+		}
+	}
+	s.SetSize(42, 22)
+	u.draw(s, time.Now())
+	if !strings.Contains(display(s), "[download]") || !strings.Contains(display(s), "[upload]") {
+		t.Fatal(display(s))
+	}
+}
+
+func TestLongResultsOpenAtNewestRow(t *testing.T) {
+	for _, cmd := range []string{"list", "operations"} {
+		u, s := testTerminal(t, "https://example.test")
+		s.SetSize(60, 12)
+		job := &task{id: 1, command: cmd, cancel: func() {}}
+		u.jobs = []*task{job}
+		u.barrier = "sync"
+		u.finish(outcome{job: job, text: "result\nnewest\n" + strings.Repeat("older\n", 20) + "oldest"})
+		u.draw(s, time.Now())
+		if got := display(s); !strings.Contains(got, "newest") || strings.Contains(got, "oldest") {
+			t.Fatal(got)
+		}
+		for range 8 {
+			press(u, tcell.KeyPgDn)
+		}
+		u.draw(s, time.Now())
+		if got := display(s); !strings.Contains(got, "oldest") {
+			t.Fatal(got)
+		}
+	}
+}

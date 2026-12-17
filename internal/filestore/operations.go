@@ -18,15 +18,14 @@ var ValidID = regexp.MustCompile("^[0-9a-f]{32}$").MatchString
 var validDigest = regexp.MustCompile("^[0-9a-f]{64}$").MatchString
 
 func (s *Store) lookup(user, id string) (o fileapi.Operation, err error) {
-	var updated int64
 	var claim string
 	o.ID = id
-	err = s.db.QueryRow("SELECT kind,name,digest,status,size,updated_at,claim FROM operations WHERE login=? AND id=?", user, id).Scan(&o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &updated, &claim)
+	err = s.db.QueryRow("SELECT kind,name,digest,status,size,created_at,updated_at,claim FROM operations WHERE login=? AND id=?", user, id).Scan(&o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt, &claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
 	if err == nil {
-		return s.expire(user, o, updated, claim)
+		return s.expire(user, o, claim)
 	}
 	return
 }
@@ -36,7 +35,7 @@ func (s *Store) Operations(user string) ([]fileapi.Operation, error) {
 	return s.listOperations(user, true)
 }
 func (s *Store) listOperations(user string, checkExpiry bool) ([]fileapi.Operation, error) {
-	rows, err := s.db.Query("SELECT id,kind,name,digest,status,size,updated_at,claim FROM operations WHERE login=? ORDER BY rowid DESC", user)
+	rows, err := s.db.Query("SELECT id,kind,name,digest,status,size,created_at,updated_at,claim FROM operations WHERE login=? ORDER BY rowid DESC", user)
 	if err != nil {
 		return nil, err
 	}
@@ -46,12 +45,11 @@ func (s *Store) listOperations(user string, checkExpiry bool) ([]fileapi.Operati
 	cutoff := s.now().Add(-pendingTTL).UnixNano()
 	for rows.Next() {
 		var o fileapi.Operation
-		var updated int64
 		var claim string
-		if err = rows.Scan(&o.ID, &o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &updated, &claim); err != nil {
+		if err = rows.Scan(&o.ID, &o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt, &claim); err != nil {
 			return nil, err
 		}
-		if checkExpiry && o.Status == fileapi.Pending && updated <= cutoff && claim == "" {
+		if checkExpiry && o.Status == fileapi.Pending && o.UpdatedAt <= cutoff && claim == "" {
 			due = append(due, len(list))
 		}
 		list = append(list, o)

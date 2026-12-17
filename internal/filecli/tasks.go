@@ -1,6 +1,7 @@
 package filecli
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -51,26 +52,26 @@ type message struct {
 	text  string
 }
 type terminal struct {
-	ctx                  context.Context
-	client               *fileclient.Client
-	token, user          string
-	serial               int
-	jobs                 []*task
-	results              chan outcome
-	waits                []int
-	barrier              string
-	log                  []message
-	scroll               int
-	wrapped              []message
-	wrapWidth, lastEntry int
-	mono, paste          bool
-	form                 string
-	resumeAlgorithm      string
-	values               []string
-	input                []rune
-	cursor, index        int
-	history              []string
-	draft, hint          string
+	ctx                    context.Context
+	client                 *fileclient.Client
+	token, user            string
+	serial                 int
+	jobs                   []*task
+	results                chan outcome
+	waits                  []int
+	barrier                string
+	log                    []message
+	scroll                 int
+	wrapped                []message
+	wrapWidth, resultStart int
+	mono, paste            bool
+	form                   string
+	resumeAlgorithm        string
+	values                 []string
+	input                  []rune
+	cursor, index          int
+	history                []string
+	draft, hint            string
 }
 
 func newUI(ctx context.Context, c *fileclient.Client) *terminal {
@@ -80,6 +81,11 @@ func newUI(ctx context.Context, c *fileclient.Client) *terminal {
 }
 func (u *terminal) note(style tone, text string) {
 	u.wrapped = nil
+	// A negative scroll targets a result by its offset from the end of the
+	// journal. Preserve it if wait or sync adds a message before the next frame.
+	if u.scroll < 0 {
+		u.scroll--
+	}
 	u.log = append(u.log, message{style, clean(text)})
 	if len(u.log) > 1500 {
 		u.log = u.log[1:]
@@ -153,6 +159,26 @@ func operation(ctx context.Context, c *fileclient.Client, t *task, token, id str
 	}
 	return r
 }
+func localDate(ns int64) string {
+	if ns == 0 {
+		return "—"
+	}
+	return time.Unix(0, ns).Local().Format("02.01.06 15:04:05")
+}
+func operationTime(o fileapi.Operation) int64 {
+	if o.Status == fileapi.Pending {
+		return o.CreatedAt
+	}
+	return o.UpdatedAt
+}
+
+func newestFilesFirst(files []fileapi.File) {
+	slices.SortStableFunc(files, func(a, b fileapi.File) int { return cmp.Compare(b.AddedAt, a.AddedAt) })
+}
+func newestOperationsFirst(list []fileapi.Operation) {
+	slices.SortStableFunc(list, func(a, b fileapi.Operation) int { return cmp.Compare(operationTime(b), operationTime(a)) })
+}
+
 func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a []string) outcome {
 	r := outcome{job: t}
 	switch t.command {
@@ -199,8 +225,9 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 		files, e := c.List(ctx, token)
 		r.err = e
 		var lines strings.Builder
+		newestFilesFirst(files)
 		for _, f := range files {
-			fmt.Fprintf(&lines, "\n#%d  %s  ·  %d Б", t.id, f.Path, f.Size)
+			fmt.Fprintf(&lines, "\n%s  %s  ·  %d Б", localDate(f.AddedAt), f.Path, f.Size)
 		}
 		if e == nil {
 			r.text = fmt.Sprintf("файлов: %d%s", len(files), lines.String())
@@ -215,10 +242,9 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 		r.err = remoteErr
 		var lines strings.Builder
 		fmt.Fprintf(&lines, "локальные ID: %v", ids)
-		// The journal opens at its bottom. Keep the newest server entries visible.
-		slices.Reverse(list)
+		newestOperationsFirst(list)
 		for _, o := range list {
-			fmt.Fprintf(&lines, "\n[%s] #%d  %s  %s  %s  %d Б", o.Type, t.id, o.Name, o.Status, o.ID, o.Size)
+			fmt.Fprintf(&lines, "\n%-10s  %s  %-9s  %s  %s  %d Б", "["+o.Type+"]", localDate(operationTime(o)), o.Status, o.Name, o.ID, o.Size)
 		}
 		r.text = lines.String()
 	}
@@ -266,7 +292,10 @@ func (u *terminal) finish(r outcome) {
 		}
 	}
 	mark := map[tone]string{success: "✓", failure: "× Ошибка", warning: "!", accent: "…"}[r.kind]
-	u.note(r.kind, mark+" "+label+" · "+r.text)
+	u.note(r.kind, time.Now().Format("15:04:05")+"  "+mark+" "+label+" · "+r.text)
+	if r.err == nil && (t.command == "list" || t.command == "operations") && u.scroll <= 0 {
+		u.scroll = -1
+	}
 	for len(u.waits) > 0 && (len(u.jobs) == 0 || u.jobs[0].id > u.waits[0]) {
 		u.note(accent, fmt.Sprintf("wait · задачи до #%d завершены", u.waits[0]))
 		u.waits = u.waits[1:]

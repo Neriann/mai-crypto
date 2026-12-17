@@ -204,6 +204,7 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			if remoteErr != nil {
 				return remoteErr
 			}
+			newestOperationsFirst(list)
 			for _, o := range list {
 				c.print("[%s] %s %s %s %d байт\n", o.Type, o.ID, o.Status, o.Name, o.Size)
 			}
@@ -253,6 +254,7 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			if len(files) == 0 {
 				lines.WriteString("Файлов пока нет.\n")
 			}
+			newestFilesFirst(files)
 			for _, file := range files {
 				fmt.Fprintf(&lines, "%s\t%d байт\n", file.Path, file.Size)
 			}

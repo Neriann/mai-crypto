@@ -142,9 +142,34 @@ func (s *Store) List(login string) ([]fileapi.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, fileapi.File{Path: "/" + path.Join(dir, entry.Name()), Size: info.Size()})
+		files = append(files, fileapi.File{Path: "/" + path.Join(dir, entry.Name()), Size: info.Size(), AddedAt: info.ModTime().UnixNano()})
 	}
-	return files, nil
+	if len(files) == 0 {
+		return files, nil
+	}
+	// Legacy rows were assigned identical timestamps at migration. Keep the
+	// file mtime for these and for files newer than the last recorded upload.
+	rows, err := s.db.Query(`SELECT name,size,MAX(updated_at) FROM operations
+ WHERE login=? AND kind='upload' AND status='completed' AND updated_at>created_at GROUP BY name`, login)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byName := make(map[string]*fileapi.File, len(files))
+	for i := range files {
+		byName[path.Base(files[i].Path)] = &files[i]
+	}
+	for rows.Next() {
+		var name string
+		var size, added int64
+		if err = rows.Scan(&name, &size, &added); err != nil {
+			return nil, err
+		}
+		if f := byName[name]; f != nil && f.Size == size && added >= f.AddedAt {
+			f.AddedAt = added
+		}
+	}
+	return files, rows.Err()
 }
 
 func (s *Store) OpenFile(login, name string) (*os.File, error) {

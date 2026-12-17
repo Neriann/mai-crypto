@@ -253,7 +253,7 @@ func (u *terminal) draw(screen tcell.Screen, now time.Time) {
 			history = startCommands(w, count)
 		}
 		if u.scroll < 0 {
-			u.scroll = max(0, len(history)-u.lastEntry-count)
+			u.scroll = max(0, len(history)-u.resultStart-count)
 		}
 		u.scroll = min(u.scroll, max(0, len(history)-count))
 		if top == 2 {
@@ -288,8 +288,10 @@ func (u *terminal) lines(w int) []message {
 	}
 	u.wrapWidth = w
 	u.wrapped = nil
-	for _, entry := range u.log {
-		u.lastEntry = len(u.wrapped)
+	for index, entry := range u.log {
+		if index == max(0, len(u.log)+u.scroll) {
+			u.resultStart = len(u.wrapped)
+		}
 		start, x := 0, 0
 		for i, r := range entry.text {
 			n := runewidth.RuneWidth(r)
