@@ -181,6 +181,9 @@ func TestDownloadChecksDestinationBeforeTransferAndDecryption(t *testing.T) {
 				if existingInitially {
 					t.Fatal("started download despite existing destination")
 				}
+				if r.Method == "POST" {
+					return response(204, ""), nil
+				}
 				create()
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("invalid ciphertext")), Request: r}, nil
 			})

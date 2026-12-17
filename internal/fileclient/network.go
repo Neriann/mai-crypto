@@ -155,6 +155,8 @@ func (c *Client) send(ctx context.Context, method, route, token, kind string, bo
 		}
 		if op != nil {
 			req.Header.Set("Operation-ID", op.ID)
+		}
+		if op != nil && method == "PUT" {
 			req.Header.Set("Content-SHA256", op.Digest)
 			req.ContentLength = op.Size
 			if reader, ok := r.(*countedReader); ok && reader.phase != nil {

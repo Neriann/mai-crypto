@@ -7,6 +7,7 @@ import (
 	"coursework/internal/filecrypt"
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -210,6 +211,19 @@ func TestDownloadRestart(t *testing.T) {
 	dir := t.TempDir()
 	attempt := 0
 	c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "POST" {
+			if r.URL.Path == fileapi.Operations {
+				return response(204, ""), nil
+			}
+			var p fileapi.Publication
+			check(t, json.NewDecoder(r.Body).Decode(&p))
+			o := fileapi.Operation{ID: strings.Split(r.URL.Path, "/")[3], Type: fileapi.Download, Digest: p.Digest, Status: fileapi.Pending}
+			if strings.HasSuffix(r.URL.Path, "/complete") {
+				o.Status = fileapi.Completed
+			}
+			b, _ := json.Marshal(o)
+			return response(200, string(b)), nil
+		}
 		attempt++
 		if r.Header.Get("Range") != "" {
 			t.Fatal("range requested")

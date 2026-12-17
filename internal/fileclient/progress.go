@@ -42,7 +42,7 @@ const (
 	Encrypt = "Шифрование"
 	Send    = "Отправка"
 	Confirm = "Ожидание подтверждения"
-	Receive = "Получение"
+	Receive = "Приём и расшифрование"
 	Verify  = "Проверка HMAC"
 	Decrypt = "Расшифрование"
 	Publish = "Публикация"

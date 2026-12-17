@@ -19,11 +19,12 @@ import (
 )
 
 type Client struct {
-	mu       sync.Mutex
-	sessions map[string]*session
-	state    string
-	base     string
-	http     *http.Client
+	mu        sync.Mutex
+	sessions  map[string]*session
+	downloads map[string]context.CancelFunc
+	state     string
+	base      string
+	http      *http.Client
 }
 
 type ResponseError struct {
@@ -46,7 +47,7 @@ func New(address string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{sessions: map[string]*session{}, state: state,
+	return &Client{downloads: make(map[string]context.CancelFunc), sessions: map[string]*session{}, state: state,
 		base: strings.TrimSuffix(base.String(), "/"),
 		http: &http.Client{
 			Timeout:       45 * time.Second,
@@ -173,7 +174,7 @@ func (c *Client) request(ctx context.Context, method, route, token, contentType 
 		result, err = readBounded(resp.Body, filecrypt.MaxEnvelope)
 		return err
 	}
-	if method == "GET" || method == "HEAD" || method == "POST" && strings.HasSuffix(route, "/cancel") {
+	if method == "GET" || method == "HEAD" || method == "POST" && strings.HasSuffix(strings.SplitN(route, "?", 2)[0], "/cancel") {
 		err := retry(ctx, run)
 		return result, err
 	}

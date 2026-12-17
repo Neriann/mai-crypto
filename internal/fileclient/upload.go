@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
@@ -43,12 +44,41 @@ func (c *Client) Operations(ctx context.Context, token string) ([]fileapi.Operat
 		return nil, e
 	}
 	var list []fileapi.Operation
-	e = json.Unmarshal(b, &list)
-	return list, e
+	if e = json.Unmarshal(b, &list); e != nil {
+		return nil, e
+	}
+	dir := c.folder(token)
+	for i, o := range list {
+		if (o.Type != fileapi.Download && o.Status != fileapi.Expired) || !filestore.ValidID(o.ID) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, o.ID)); os.IsNotExist(err) {
+			continue
+		}
+		if o.Status == fileapi.Pending {
+			if updated, ok, err := c.recoverDownload(ctx, token, o.ID); err != nil {
+				return nil, err
+			} else if ok {
+				list[i] = updated
+			}
+		} else {
+			c.finish(token, o.ID)
+		}
+	}
+	return list, nil
 }
 func (c *Client) Operation(ctx context.Context, token, id string, cancel bool) (fileapi.Operation, error) {
+	if !filestore.ValidID(id) {
+		return fileapi.Operation{}, filestore.ErrName
+	}
+	if o, ok, err := c.recoverDownload(ctx, token, id); err != nil || ok && !cancel {
+		return o, err
+	}
 	o, err := c.lookupOperation(ctx, token, id, cancel)
-	if err == nil && (o.Status == fileapi.Completed || o.Status == fileapi.Cancelled) {
+	if err == nil && (o.Status == fileapi.Completed || o.Status == fileapi.Cancelled || o.Status == fileapi.Expired) {
+		if o.Type == fileapi.Download && o.Status == fileapi.Cancelled {
+			c.stopDownload(token, id)
+		}
 		c.finish(token, id)
 	}
 	return o, err
@@ -63,6 +93,9 @@ func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel b
 	if cancel {
 		method = "POST"
 		route += "/cancel"
+		if c.DownloadAlgorithm(token, id) != "" {
+			route += "?type=download"
+		}
 	}
 	b, e := c.request(ctx, method, route, token, "", nil, 200)
 	if e != nil {
@@ -72,7 +105,7 @@ func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel b
 		return o, errors.New("invalid operation response")
 	}
 	switch o.Status {
-	case fileapi.Completed, fileapi.Cancelled:
+	case fileapi.Completed, fileapi.Cancelled, fileapi.Expired:
 	case fileapi.Pending:
 		if cancel {
 			return o, errors.New("cancellation not confirmed")
@@ -97,6 +130,8 @@ func (c *Client) finish(token, id string) {
 	os.Remove(filepath.Join(dir, id))
 	os.Remove(filepath.Join(dir, id+".bin"))
 	os.Remove(filepath.Join(dir, id+".tmp"))
+	os.Remove(filepath.Join(dir, id+".receipt"))
+	os.Remove(filepath.Join(dir, id+".receipt.tmp"))
 	_ = syncDirectory(dir)
 }
 
@@ -115,12 +150,15 @@ func (c *Client) record(path string, o fileapi.Operation) error {
 			return e
 		}
 	}
+	return saveRecord(path, o)
+}
+func saveRecord(path string, v any) error {
 	f, e := os.OpenFile(path+".tmp", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
 		return e
 	}
 	defer os.Remove(path + ".tmp")
-	if e = errors.Join(json.NewEncoder(f).Encode(o), f.Sync(), f.Close()); e != nil {
+	if e = errors.Join(json.NewEncoder(f).Encode(v), f.Sync(), f.Close()); e != nil {
 		return e
 	}
 	if e = os.Rename(path+".tmp", path); e != nil {
@@ -128,8 +166,8 @@ func (c *Client) record(path string, o fileapi.Operation) error {
 	}
 	return syncDirectory(filepath.Dir(path))
 }
-func (c *Client) registerUpload(ctx context.Context, token string, o fileapi.Operation) error {
-	data, e := json.Marshal(fileapi.UploadIntent{ID: o.ID, Name: o.Name})
+func (c *Client) registerOperation(ctx context.Context, token string, o fileapi.Operation) error {
+	data, e := json.Marshal(fileapi.UploadIntent{ID: o.ID, Name: o.Name, Type: o.Type})
 	if e != nil {
 		return e
 	}
@@ -156,10 +194,13 @@ func (c *Client) registerUpload(ctx context.Context, token string, o fileapi.Ope
 			}
 			return fmt.Errorf("результат регистрации неизвестен: %w", probe)
 		}
+		if remote.Status == fileapi.Expired {
+			return ErrExpired
+		}
 		if remote.Status == fileapi.Cancelled {
 			return ErrCancelled
 		}
-		if remote.Name != o.Name || remote.Status != fileapi.Pending || remote.Digest != "" {
+		if remote.Name != o.Name || remote.Type != o.Type || remote.Status != fileapi.Pending || remote.Digest != "" {
 			return filestore.ErrConflict
 		}
 		return nil
@@ -174,14 +215,14 @@ func (c *Client) prepare(ctx context.Context, token, name string, write func(io.
 	if err = syncDirectory(c.state); err != nil {
 		return err
 	}
-	o := fileapi.Operation{ID: newID(), Name: name, Status: fileapi.Pending}
+	o := fileapi.Operation{Type: fileapi.Upload, ID: newID(), Name: name, Status: fileapi.Pending}
 	path := filepath.Join(dir, o.ID)
 	if err = c.record(path, o); err != nil {
 		return err
 	}
 	defer c.track(ctx, token, o)(&err)
 	startPhase(ctx, "Регистрация", 0)
-	if err = c.registerUpload(ctx, token, o); err != nil {
+	if err = c.registerOperation(ctx, token, o); err != nil {
 		var response *ResponseError
 		if errors.As(err, &response) && response.Status == 409 {
 			c.finish(token, o.ID)
@@ -221,11 +262,16 @@ func (c *Client) seal(path string, o *fileapi.Operation, write func(io.Writer) e
 	}
 	return e
 }
-func (c *Client) Resume(ctx context.Context, token, id string) (err error) {
+func (c *Client) Resume(ctx context.Context, token, id string, key ...[]byte) (err error) {
 	if !filestore.ValidID(id) {
 		return filestore.ErrName
 	}
 	b, e := os.ReadFile(filepath.Join(c.folder(token), id))
+	if os.IsNotExist(e) {
+		if remote, probe := c.Operation(ctx, token, id, false); probe == nil && remote.Status == fileapi.Expired {
+			return ErrExpired
+		}
+	}
 	if e != nil {
 		return e
 	}
@@ -233,7 +279,27 @@ func (c *Client) Resume(ctx context.Context, token, id string) (err error) {
 	if e = json.Unmarshal(b, &o); e != nil || o.ID != id {
 		return errors.New("invalid local record")
 	}
+	if o.Type == "" {
+		o.Type = fileapi.Upload
+	}
+	if o.Type == fileapi.Download {
+		var plan downloadPlan
+		if e = json.Unmarshal(b, &plan); e != nil {
+			return e
+		}
+		var secret []byte
+		if len(key) > 0 {
+			secret = key[0]
+		}
+		return c.runDownload(ctx, token, plan, secret, true)
+	}
 	if o.Digest == "" {
+		if slices.Contains(c.Active(token), id) {
+			return errors.New("шифрование ещё не завершено")
+		}
+		if remote, probe := c.Operation(ctx, token, id, false); probe == nil && remote.Status == fileapi.Expired {
+			return ErrExpired
+		}
 		return errors.New("контейнер ещё не готов. Если шифрование прервано, отмените ID через cancel и начните новый upload")
 	}
 	defer c.track(ctx, token, o)(&err)
@@ -267,6 +333,11 @@ func (c *Client) track(ctx context.Context, token string, o fileapi.Operation) f
 			c.mu.Unlock()
 		}
 		if *err != nil {
+			var resp *ResponseError
+			if errors.Is(*err, ErrExpired) || errors.As(*err, &resp) && resp.Status == 410 {
+				c.finish(token, o.ID)
+				*err = ErrExpired
+			}
 			*err = fmt.Errorf("operation_id=%s: %w", o.ID, *err)
 		}
 	}
@@ -291,11 +362,14 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 					return fmt.Errorf("результат неизвестен: %w", e)
 				}
 			} else {
+				if remote.Status == fileapi.Expired {
+					return ErrExpired
+				}
 				if remote.Status == fileapi.Cancelled {
 					c.finish(token, o.ID)
 					return ErrCancelled
 				}
-				if remote.Name != o.Name || (remote.Digest != "" || remote.Status == fileapi.Completed) && remote.Digest != o.Digest {
+				if remote.Type == fileapi.Download || remote.Name != o.Name || (remote.Digest != "" || remote.Status == fileapi.Completed) && remote.Digest != o.Digest {
 					return filestore.ErrConflict
 				}
 				if remote.Status == fileapi.Completed {
@@ -334,3 +408,5 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 }
 
 var ErrCancelled = errors.New("cancelled")
+
+var ErrExpired = errors.New("срок действия операции истёк (expired). Начните новый upload или download")
