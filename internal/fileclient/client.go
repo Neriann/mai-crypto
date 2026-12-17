@@ -108,14 +108,17 @@ func (c *Client) Upload(ctx context.Context, token, name, algorithm string, key,
 	if err := c.checkUpload(ctx, token, route); err != nil {
 		return err
 	}
-	envelope, err := filecrypt.Seal(algorithm, key, plaintext)
-	if err != nil {
-		return err
+	if len(plaintext) > filecrypt.MaxPlaintext {
+		return filecrypt.ErrTooLarge
 	}
-	if err := c.checkUpload(ctx, token, route); err != nil {
+	return c.prepare(ctx, token, name, func(w io.Writer) error {
+		envelope, err := filecrypt.Seal(algorithm, key, plaintext)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(envelope)
 		return err
-	}
-	return c.prepare(ctx, token, name, func(w io.Writer) error { _, err := w.Write(envelope); return err })
+	})
 }
 
 // Checks are advisory; the server's atomic publication resolves concurrent uploads.

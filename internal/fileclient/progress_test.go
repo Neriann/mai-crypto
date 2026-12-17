@@ -13,6 +13,9 @@ func TestProgressPhases(t *testing.T) {
 	p := new(Progress)
 	ctx := WithProgress(t.Context(), p)
 	c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "POST" && r.URL.Path == "/v1/operations" {
+			return response(204, ""), nil
+		}
 		if r.Method == "HEAD" {
 			return response(404, ""), nil
 		}

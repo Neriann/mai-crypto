@@ -48,10 +48,7 @@ func (c *Client) UploadFile(ctx context.Context, token, name, algorithm string, 
 		return err
 	}
 	return c.prepare(ctx, token, name, func(w io.Writer) error {
-		if err := filecrypt.SealStream(algorithm, key, &countedReader{contextReader{ctx, in}, startPhase(ctx, Encrypt, info.Size())}, w); err != nil {
-			return err
-		}
-		return c.checkUpload(ctx, token, route)
+		return filecrypt.SealStream(algorithm, key, &countedReader{contextReader{ctx, in}, startPhase(ctx, Encrypt, info.Size())}, w)
 	})
 }
 

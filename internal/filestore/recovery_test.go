@@ -262,3 +262,49 @@ func TestParallelPublishAndCancel(t *testing.T) {
 		t.Fatal("overwritten")
 	}
 }
+
+func TestIntentBinding(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	must(t, s.SaveAccount("u", make([]byte, 48)))
+	id := strings.Repeat("c", 32)
+	for range 2 {
+		must(t, s.RegisterUpload("u", id, "name"))
+	}
+	if e := s.RegisterUpload("u", id, "other"); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	var n int
+	must(t, s.db.QueryRow("SELECT count(*) FROM operations WHERE id=? AND status='pending' AND digest=''", id).Scan(&n))
+	if n != 1 {
+		t.Fatal(n)
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("body")))
+	if _, e := s.Upload("u", id, "other", sum, strings.NewReader("body")); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	_, e := s.Upload("u", id, "name", sum, strings.NewReader("partial"))
+	if !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	if _, e = s.Upload("u", id, "name", strings.Repeat("0", 64), strings.NewReader("body")); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	must(t, s.RegisterUpload("u", id, "name"))
+	o, e := s.Upload("u", id, "name", sum, strings.NewReader("body"))
+	must(t, e)
+	if o.Status != "completed" || o.Digest != sum {
+		t.Fatal(o)
+	}
+	must(t, s.RegisterUpload("u", id, "name"))
+	o, e = s.Operation("u", id, false)
+	must(t, e)
+	if o.Status != "completed" || o.Digest != sum {
+		t.Fatal(o)
+	}
+	id = strings.Repeat("d", 32)
+	_, e = s.Operation("u", id, true)
+	must(t, e)
+	if e = s.RegisterUpload("u", id, "late"); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+}

@@ -26,6 +26,7 @@ func New(store *filestore.Store) http.Handler {
 	})
 	mux.HandleFunc("POST "+fileapi.Logout, s.logout)
 	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, "", bearer(r)) })
+	mux.HandleFunc("POST "+fileapi.Operations, s.withLogin(s.registerUpload))
 	mux.HandleFunc("GET "+fileapi.Operations, s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Operations+"/{id}", s.withLogin(s.operations))
 	mux.HandleFunc("POST "+fileapi.Operations+"/{id}/cancel", s.withLogin(s.operations))
@@ -145,4 +146,19 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(value)
+}
+
+func (s *Server) registerUpload(w http.ResponseWriter, r *http.Request, user string) {
+	var intent fileapi.UploadIntent
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&intent) != nil || dec.Decode(new(any)) != io.EOF {
+		fail(w, http.StatusBadRequest, "invalid upload registration")
+		return
+	}
+	if err := s.store.RegisterUpload(user, intent.ID, intent.Name); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

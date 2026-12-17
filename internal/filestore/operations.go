@@ -160,13 +160,44 @@ func (s *Store) Operation(user, id string, cancel bool) (fileapi.Operation, erro
 	}
 	return s.lookup(user, id)
 }
+
+// RegisterUpload binds the name before encryption. The digest cannot be
+// known until the client has generated the IV and sealed the container.
+func (s *Store) RegisterUpload(user, id, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !ValidLogin(user) || !ValidID(id) || !ValidName(name) {
+		return ErrName
+	}
+	o, err := s.lookup(user, id)
+	if err == nil {
+		if o.Name != name || o.Status == fileapi.Cancelled {
+			return ErrConflict
+		}
+		return nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if _, err = s.root.Lstat("files/" + user + "/" + name); err == nil {
+		return ErrConflict
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES(?,?,?,'','pending')", user, id, name)
+	return err
+}
+
 func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool) (*os.File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !ValidLogin(user) || !ValidName(name) || !ValidID(id) || !validDigest(sum) {
 		return nil, ErrName
 	}
-	if _, err := s.db.Exec("INSERT INTO operations(login,id,name,digest,status) VALUES(?,?,?,?,'pending') ON CONFLICT DO NOTHING", user, id, name, sum); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO operations(login,id,name,digest,status)
+ VALUES(?,?,?,?,'pending')
+ ON CONFLICT(login,id) DO UPDATE SET digest=excluded.digest
+ WHERE operations.status='pending' AND operations.name=excluded.name AND operations.digest=''`, user, id, name, sum); err != nil {
 		return nil, err
 	}
 	o, err := s.lookup(user, id)

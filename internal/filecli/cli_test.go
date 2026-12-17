@@ -1,6 +1,7 @@
 package filecli
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -122,6 +123,8 @@ func TestConsoleWaitAllowsConcurrentCommands(t *testing.T) {
 		switch {
 		case r.URL.Path == "/v1/login":
 			w.Write([]byte(`{"token":"test-token"}`))
+		case r.Method == "POST" && r.URL.Path == "/v1/operations":
+			w.WriteHeader(204)
 		case r.Method == http.MethodHead:
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPut:
@@ -330,67 +333,11 @@ func TestConsoleLogoutDuringLogin(t *testing.T) {
 	}
 }
 
-func TestConsoleBackAtEveryPrompt(t *testing.T) {
-	for _, command := range []struct {
-		name          string
-		values        []string
-		authenticated bool
-	}{
-		{"register", []string{"alice", "password12"}, false},
-		{"login", []string{"alice", "password12"}, false},
-		{"upload", []string{"file", "local", "magenta", "000102030405060708090a0b0c0d0e0f"}, true},
-		{"download", []string{"file", "local", "magenta", "000102030405060708090a0b0c0d0e0f"}, true},
-		{"delete", []string{"file"}, true},
-	} {
-		for step := range command.values {
-			t.Run(command.name+"/"+[]string{"first", "second", "third", "fourth"}[step], func(t *testing.T) {
-				var requests atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					requests.Add(1)
-					if r.URL.Path == "/v1/login" {
-						w.Write([]byte(`{"token":"session"}`))
-					} else if r.URL.Path == "/v1/files" && r.Method == http.MethodGet {
-						w.Write([]byte(`[]`))
-					} else {
-						t.Errorf("canceled command made request: %s %s", r.Method, r.URL.Path)
-					}
-				}))
-				defer server.Close()
-				t.Setenv("MAI_STATE", t.TempDir()+"/state")
-				client, err := fileclient.New(server.URL)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var commands []string
-				if command.authenticated {
-					commands = append(commands, "login", "alice", "password12", "sync")
-				}
-				commands = append(commands, command.name)
-				commands = append(commands, command.values[:step]...)
-				commands = append(commands, " back ", "help")
-				if command.authenticated {
-					commands = append(commands, "list", "sync")
-				}
-				commands = append(commands, "exit")
-				var output bytes.Buffer
-				if err := Run(t.Context(), client, strings.NewReader(strings.Join(commands, "\n")), &output); err != nil {
-					t.Fatal(err)
-				}
-				if strings.Count(output.String(), help) != 2 || !strings.Contains(output.String(), "Команда отменена.") {
-					t.Fatalf("did not return to commands: %s", output.String())
-				}
-				var want int32
-				if command.authenticated {
-					want = 2 // Initial login and list after canceling the command.
-					if !strings.Contains(output.String(), "list: готово") {
-						t.Fatal("session lost after back")
-					}
-				}
-				if requests.Load() != want {
-					t.Fatalf("requests = %d, want %d", requests.Load(), want)
-				}
-			})
-		}
+func TestTextLiteralBack(t *testing.T) {
+	c := &console{input: bufio.NewScanner(strings.NewReader("back\nback\n")), output: io.Discard}
+	values, ok := c.read("Логин", "Имя файла на сервере")
+	if !ok || len(values) != 2 || values[0] != "back" || values[1] != "back" {
+		t.Fatal(values)
 	}
 }
 
@@ -406,6 +353,8 @@ func TestLogoutUploadOrder(t *testing.T) {
 			events := make(chan string, 5)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.Method == "POST" && r.URL.Path == "/v1/operations":
+					w.WriteHeader(204)
 				case r.URL.Path == "/v1/operations":
 					io.WriteString(w, "[]")
 				case r.URL.Path == "/v1/login":
@@ -448,7 +397,7 @@ func TestLogoutUploadOrder(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("upload not started")
 			}
-			io.WriteString(input, "logout\nback\nlogout\ncancel\nsync\nlogin\nu\npassword\nsync\noperations\nsync\nexit\n")
+			io.WriteString(input, "logout\n\nlogout\ncancel\nsync\nlogin\nu\npassword\nsync\noperations\nsync\nexit\n")
 			select {
 			case err := <-done:
 				if err != nil {

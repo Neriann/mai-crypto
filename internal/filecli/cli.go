@@ -27,7 +27,7 @@ var help = fmt.Sprintf(`
   УЧЁТНАЯ ЗАПИСЬ
     register    Создать учётную запись
     login       Войти в систему
-    logout      Выйти (cancel, wait или back)
+    logout      Выйти (cancel, wait или пустая строка)
 
   ФАЙЛЫ · требуется вход
     list        Показать файлы на сервере
@@ -44,7 +44,6 @@ var help = fmt.Sprintf(`
     sync        Дождаться задач перед следующей командой
 
   НАВИГАЦИЯ
-    back        Отменить ввод параметров и вернуться к командам
     help        Показать эту справку
     exit        Дождаться запущенных задач и закрыть клиент
 
@@ -83,19 +82,16 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 			}
 		}
 		switch command := strings.TrimSpace(c.input.Text()); command {
-		case "", "help", "back":
+		case "", "help":
 			c.print("%s\n", help)
 		case "exit":
 			return nil
 		case "logout":
 			cancelActive := false
 			if len(c.slots) > 0 {
-				values, ok := c.read("Есть активные задачи. cancel — отменить и выйти, wait — дождаться и выйти, back — остаться")
+				values, ok := c.read("Есть активные задачи. cancel — отменить и выйти, wait — дождаться и выйти, пустая строка — остаться")
 				if !ok {
 					return c.input.Err()
-				}
-				if values == nil {
-					continue
 				}
 				switch strings.TrimSpace(values[0]) {
 				case "cancel":
@@ -162,9 +158,6 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 			if !ok {
 				return c.input.Err()
 			}
-			if values == nil {
-				continue
-			}
 			if command == "register" {
 				c.start(command, func() error {
 					return client.Register(requestCtx, values[0], values[1])
@@ -221,9 +214,6 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 		if !ok {
 			return false
 		}
-		if values == nil {
-			return true
-		}
 		id := values[0]
 		if command == "cancel" {
 			c.launch(command, func() error { return c.cancelUpload(ctx, client, token, id) })
@@ -261,17 +251,11 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 		if !ok {
 			return false
 		}
-		if values == nil {
-			return true
-		}
 		c.start(command, func() error { return client.Delete(ctx, token, values[0]) })
 	case "upload", "download":
 		values, ok := c.read("Имя файла на сервере", "Локальный путь", "Алгоритм (macguffin или magenta)", "Ключ в hex")
 		if !ok {
 			return false
-		}
-		if values == nil {
-			return true
 		}
 		key, err := hex.DecodeString(strings.TrimSpace(values[3]))
 		if err != nil || len(key) == 0 {
@@ -288,7 +272,6 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 	return true
 }
 
-// A nil result with ok=true means back; ok=false means EOF or a read error.
 func (c *console) read(labels ...string) ([]string, bool) {
 	values := make([]string, 0, len(labels))
 	for _, label := range labels {
@@ -307,10 +290,6 @@ func (c *console) read(labels ...string) ([]string, bool) {
 				return nil, false
 			}
 			value = c.input.Text()
-		}
-		if strings.TrimSpace(value) == "back" {
-			c.print("Команда отменена. Введите команду или help.\n")
-			return nil, true
 		}
 		values = append(values, value)
 	}

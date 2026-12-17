@@ -112,6 +112,9 @@ func TestUploadChecksBeforeAndAfterEncryption(t *testing.T) {
 			}
 			checks := 0
 			client.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == "POST" && r.URL.Path == "/v1/operations" && checks == 1 {
+					return response(204, ""), nil
+				}
 				if r.Method != http.MethodHead {
 					t.Fatalf("unexpected transfer: %s", r.Method)
 				}

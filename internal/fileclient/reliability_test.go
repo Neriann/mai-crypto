@@ -137,7 +137,7 @@ func TestLostReplyAndResume(t *testing.T) {
 		} else {
 			check(t, e)
 		}
-		if got := strings.Join(requests, ","); lost && got != "HEAD,HEAD,PUT,GET" || !lost && got != "HEAD,HEAD,PUT,GET,POST,GET,PUT" {
+		if got := strings.Join(requests, ","); lost && got != "HEAD,POST,HEAD,PUT,GET" || !lost && got != "HEAD,POST,HEAD,PUT,GET,POST,GET,PUT" {
 			t.Fatal(got)
 		}
 		list, e := s.Operations("u")
@@ -239,5 +239,137 @@ func TestDownloadRestart(t *testing.T) {
 	cancel()
 	if !errors.Is(pause(ctx, 1), context.Canceled) {
 		t.Fatal("retry not cancelled")
+	}
+}
+
+func TestRegistrationBeforeEncryption(t *testing.T) {
+	c := isolated(t)
+	dir := t.TempDir()
+	s, e := filestore.Open(dir)
+	check(t, e)
+	defer func() { s.Close() }()
+	check(t, s.SaveAccount("u", make([]byte, 48)))
+	var requests []string
+	offline := false
+	connect := func() string {
+		pair, e := s.Issue("u", "")
+		check(t, e)
+		c.saveSession("u", pair)
+		handler := fileserver.New(s)
+		c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			requests = append(requests, r.Method)
+			if offline {
+				return nil, io.ErrUnexpectedEOF
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			if r.Method == "POST" && r.URL.Path == fileapi.Operations {
+				if rec.Code != 204 {
+					t.Fatal(rec.Code)
+				}
+				return nil, io.ErrUnexpectedEOF // registration committed, response lost
+			}
+			return rec.Result(), nil
+		})
+		return pair.Token
+	}
+	token := connect()
+	var id string
+	ctx := t.Context()
+	key := make([]byte, 16)
+	plain := []byte("original")
+	e = c.prepare(ctx, token, "file", func(w io.Writer) error {
+		ids, e := c.Local(token)
+		check(t, e)
+		list, e := c.Operations(ctx, token)
+		check(t, e)
+		if len(ids) != 1 || len(list) != 1 || list[0].ID != ids[0] || list[0].Status != "pending" || list[0].Digest != "" {
+			t.Fatal(ids, list)
+		}
+		id = ids[0]
+		if e = c.Resume(ctx, token, id); e == nil {
+			t.Fatal("partial container accepted")
+		}
+		if active := c.Active(token); len(active) != 1 || active[0] != id {
+			t.Fatal(active)
+		}
+		// Shut down the store before the second HEAD, during local encryption.
+		offline = true
+		check(t, s.Close())
+		return filecrypt.SealStream("magenta", key, bytes.NewReader(plain), w)
+	})
+	if e == nil || !strings.Contains(e.Error(), id) || strings.Join(requests, ",") != "POST,GET,GET,HEAD,HEAD,HEAD" {
+		t.Fatal(e, requests)
+	}
+	path := filepath.Join(c.folder(token), id+".bin")
+	saved, e := os.ReadFile(path)
+	check(t, e)
+	s, e = filestore.Open(dir)
+	check(t, e)
+	c, e = New(c.base)
+	check(t, e)
+	offline = false
+	token = connect()
+	list, e := c.Operations(ctx, token)
+	check(t, e)
+	if len(list) != 1 || list[0].ID != id || list[0].Status != "pending" {
+		t.Fatal(list)
+	}
+	check(t, c.Resume(ctx, token, id))
+	list, e = c.Operations(ctx, token)
+	check(t, e)
+	if len(list) != 1 || list[0].ID != id || list[0].Status != "completed" {
+		t.Fatal(list)
+	}
+	got, e := os.ReadFile(dir + "/files/u/file")
+	check(t, e)
+	if !bytes.Equal(saved, got) {
+		t.Fatal("container changed")
+	}
+	if _, e = os.Stat(path); !os.IsNotExist(e) {
+		t.Fatal("container not cleaned")
+	}
+}
+
+func TestCancelDuringPreparation(t *testing.T) {
+	c := isolated(t)
+	s, e := filestore.Open(t.TempDir())
+	check(t, e)
+	defer s.Close()
+	check(t, s.SaveAccount("u", make([]byte, 48)))
+	pair, e := s.Issue("u", "")
+	check(t, e)
+	c.saveSession("u", pair)
+	handler := fileserver.New(s)
+	c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "PUT" {
+			t.Fatal("cancelled upload sent")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+	p := new(Progress)
+	ctx := WithProgress(t.Context(), p)
+	e = c.prepare(ctx, pair.Token, "file", func(w io.Writer) error {
+		id := p.Operation().ID
+		if !filestore.ValidID(id) {
+			t.Fatal("missing id")
+		}
+		o, e := c.Operation(ctx, pair.Token, id, true)
+		check(t, e)
+		if o.Status != "cancelled" {
+			t.Fatal(o)
+		}
+		_, e = w.Write([]byte("late"))
+		return e
+	})
+	if !errors.Is(e, ErrCancelled) {
+		t.Fatal(e)
+	}
+	entries, e := os.ReadDir(c.folder(pair.Token))
+	check(t, e)
+	if len(entries) != 0 {
+		t.Fatal(entries)
 	}
 }

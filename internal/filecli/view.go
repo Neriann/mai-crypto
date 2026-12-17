@@ -146,7 +146,7 @@ func (u *terminal) prompt() (string, string) {
 		if u.hint != "" {
 			return "Команда", "! " + u.hint
 		}
-		return "Команда", "Tab дополнить · ↑ ↓ история · PgUp журнал · help справка · back назад"
+		return "Команда", "Tab дополнить · ↑ ↓ история · PgUp журнал · help справка"
 	}
 	tip := "Esc назад"
 	switch u.field() {
@@ -156,8 +156,8 @@ func (u *terminal) prompt() (string, string) {
 		tip = u.keyHint()
 	case "Алгоритм":
 		tip = "macguffin или magenta"
-	case "cancel / wait / back":
-		tip = "cancel отменить и выйти · wait дождаться · back остаться"
+	case "cancel / wait / Esc":
+		tip = "cancel отменить и выйти · wait дождаться · Esc остаться"
 	case "#задача или operation_id":
 		tip = "#3 остановить задачу · ID отменить загрузку"
 	}

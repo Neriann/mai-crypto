@@ -84,7 +84,7 @@ func TestTerminalEditorAndSecrets(t *testing.T) {
 		t.Fatal("key visible")
 	}
 	press(u, tcell.KeyCtrlU)
-	typeText(u, "back\n")
+	press(u, tcell.KeyEsc)
 	if u.form != "" || len(u.history) != 2 || strings.Contains(fmt.Sprint(u.log), "HideMe") {
 		t.Fatal("form retained")
 	}
@@ -162,7 +162,7 @@ func TestTerminalTransfers(t *testing.T) {
 			w.WriteHeader(201)
 			fmt.Fprintf(w, `{"operation_id":%q,"name":%q,"sha256":%q,"size":%d,"status":"completed"}`, r.Header.Get("Operation-ID"), strings.TrimPrefix(r.URL.Path, "/v1/files/"), r.Header.Get("Content-SHA256"), n)
 		case "POST":
-			if r.URL.Path == "/v1/logout" {
+			if r.URL.Path == "/v1/logout" || r.URL.Path == "/v1/operations" {
 				w.WriteHeader(204)
 				return
 			}
@@ -208,7 +208,9 @@ func TestTerminalTransfers(t *testing.T) {
 	}
 	press(u, tcell.KeyEsc)
 	press(u, tcell.KeyCtrlU)
-	typeText(u, "logout\nback\ncancel\n#1\n")
+	typeText(u, "logout\n")
+	press(u, tcell.KeyEsc)
+	typeText(u, "cancel\n#1\n")
 	nextResult(t, u)
 	if !strings.Contains(fmt.Sprint(u.log), "cancelled") || len(u.waits) != 1 {
 		t.Fatal(u.log)
@@ -264,5 +266,25 @@ func TestStartupCommands(t *testing.T) {
 		if size[0] >= 80 && !strings.Contains(text, "Зашифровать") {
 			t.Fatal("missing full help")
 		}
+	}
+}
+
+func TestEscapeAtEveryPrompt(t *testing.T) {
+	u, _ := testTerminal(t, "https://example.test")
+	u.token = "session"
+	for cmd, labels := range fields {
+		for i := range labels {
+			u.form = cmd
+			u.values = make([]string, i)
+			typeText(u, "partial")
+			press(u, tcell.KeyEsc)
+			if u.form != "" || len(u.input) != 0 || len(u.values) != 0 || len(u.jobs) != 0 || u.token != "session" {
+				t.Fatalf("%s step %d", cmd, i)
+			}
+		}
+	}
+	typeText(u, "download\nback\n")
+	if u.field() != "Путь назначения" || u.values[0] != "back" {
+		t.Fatal("file name reserved")
 	}
 }

@@ -42,3 +42,8 @@ type Operation struct {
 	Status string `json:"status"`
 	Size   int64  `json:"size"`
 }
+
+type UploadIntent struct {
+	ID   string `json:"operation_id"`
+	Name string `json:"name"`
+}

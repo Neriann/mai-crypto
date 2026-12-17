@@ -202,6 +202,8 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 		r.err = e
 		var lines strings.Builder
 		fmt.Fprintf(&lines, "локальные ID: %v", ids)
+		// The journal opens at its bottom. Keep the newest server entries visible.
+		slices.Reverse(list)
 		for _, o := range list {
 			fmt.Fprintf(&lines, "\n#%d  %s  %s  %s  %d Б", t.id, o.Name, o.Status, o.ID, o.Size)
 		}

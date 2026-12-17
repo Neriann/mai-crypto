@@ -14,7 +14,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 )
 
-var commands = strings.Fields("help login register logout list upload download delete operations status resume cancel wait sync back exit")
+var commands = strings.Fields("help login register logout list upload download delete operations status resume cancel wait sync exit")
 var fields = map[string][]string{
 	"login": {"Логин", "Пароль"}, "register": {"Логин", "Пароль"},
 	"upload":   {"Имя на сервере", "Путь к исходнику", "Алгоритм", "Ключ hex"},
@@ -22,7 +22,7 @@ var fields = map[string][]string{
 	"delete":   {"Имя на сервере"},
 	"status":   {"operation_id"}, "resume": {"operation_id"},
 	"cancel": {"#задача или operation_id"},
-	"logout": {"cancel / wait / back"},
+	"logout": {"cancel / wait / Esc"},
 }
 
 func (u *terminal) field() string {
@@ -71,11 +71,6 @@ func (u *terminal) key(e *tcell.EventKey) {
 		value := string(u.input)
 		u.setInput("")
 		u.hint = ""
-		if strings.TrimSpace(value) == "back" {
-			u.reset()
-			u.note(muted, "↩ Возврат к командам")
-			return
-		}
 		if u.form != "" {
 			u.submit(value)
 		} else {
@@ -243,9 +238,9 @@ func (u *terminal) submit(v string) {
 			u.hint = u.keyHint()
 			return
 		}
-	case "cancel / wait / back":
+	case "cancel / wait / Esc":
 		if v != "wait" && v != "cancel" {
-			u.hint = "Выберите cancel, wait или back"
+			u.hint = "Выберите cancel, wait или нажмите Esc"
 			return
 		}
 		u.reset()
