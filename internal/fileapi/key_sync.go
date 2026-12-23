@@ -15,9 +15,13 @@ const (
 	KeyCompleted         = "completed"
 	KeyCancelled         = "cancelled"
 	KeyExpired           = "expired"
+	KeyOutgoing          = "outgoing"
+	KeyIncoming          = "incoming"
+	KeyOtherSession      = "other_session"
 )
 
 type KeyExchange struct {
+	Direction      string `json:"direction,omitempty"`
 	ID             string `json:"id"`
 	Status         string `json:"status"`
 	ExpiresAt      int64  `json:"expires_at_ns"`

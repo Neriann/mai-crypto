@@ -401,8 +401,12 @@ func TestKeyCommandsInTerminal(t *testing.T) {
 		t.Fatal("missing exchange ID validation")
 	}
 	typeText(u, strings.Repeat("a", 32)+"\n")
-	if u.field() != fingerprintLabel {
-		t.Fatal("missing peer fingerprint field")
+	if u.field() != confirmationLabel {
+		t.Fatal("missing fingerprint comparison field")
+	}
+	typeText(u, "maybe\n")
+	if u.field() != confirmationLabel || u.hint == "" {
+		t.Fatal("accepted a response other than yes/no")
 	}
 	press(u, tcell.KeyEsc)
 	typeText(u, "download\n")

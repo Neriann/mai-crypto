@@ -21,11 +21,16 @@ import (
 	"coursework/internal/validation"
 )
 
+var ErrKeyCompletionUnconfirmed = errors.New("Ключ сохранён локально. Завершение обмена на сервере не подтверждено")
+
 type localExchange struct {
 	mu         sync.Mutex
 	ctx        context.Context
 	stop       context.CancelFunc
 	party      *dh.Party
+	id         string
+	requestID  string
+	public     []byte
 	sender     bool
 	transcript []byte
 	peer       []byte
@@ -84,18 +89,30 @@ func newKeyParty() (*dh.Party, error) {
 	return dh.NewParty(group)
 }
 
-func (c *Client) rememberExchange(token, id string, party *dh.Party, sender bool) error {
+// The empty map key owns the receiver's request before its server ID is known.
+func (c *Client) prepareExchange(token, id string, sender bool, expiresAt time.Time) (*localExchange, error) {
+	party, err := newKeyParty()
+	if err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.sessions[token]
 	if s == nil {
-		return domain.ErrUnauthorized
+		party.Destroy()
+		return nil, domain.ErrUnauthorized
 	}
-	if s.exchanges[id] != nil {
-		return domain.ErrConflict
+	if x := s.exchanges[id]; x != nil && x.ctx.Err() == nil {
+		party.Destroy()
+		return x, nil
 	}
-	ctx, stop := context.WithTimeout(context.Background(), fileapi.KeyExchangeTTL*time.Second)
-	x := &localExchange{ctx: ctx, stop: stop, party: party, sender: sender}
+	deadline := time.Now().Add(fileapi.KeyExchangeTTL * time.Second)
+	if !expiresAt.IsZero() && expiresAt.Before(deadline) {
+		deadline = expiresAt
+	}
+	ctx, stop := context.WithDeadline(context.Background(), deadline)
+	x := &localExchange{ctx: ctx, stop: stop, party: party, sender: sender,
+		id: id, requestID: newID(), public: keysync.Public(party)}
 	s.exchanges[id] = x
 	context.AfterFunc(ctx, func() {
 		x.mu.Lock()
@@ -104,10 +121,27 @@ func (c *Client) rememberExchange(token, id string, party *dh.Party, sender bool
 		x.mu.Unlock()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if s.exchanges[id] == x {
-			delete(s.exchanges, id)
+		for key, current := range s.exchanges {
+			if current == x {
+				delete(s.exchanges, key)
+			}
 		}
 	})
+	return x, nil
+}
+
+func (c *Client) bindExchange(token, id string, x *localExchange) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.sessions[token]
+	if s == nil {
+		return domain.ErrUnauthorized
+	}
+	if previous := s.exchanges[id]; previous != nil && previous != x && previous.ctx.Err() == nil {
+		return domain.ErrConflict
+	}
+	s.exchanges[id] = x
+	x.id = id
 	return nil
 }
 
@@ -122,7 +156,9 @@ func (c *Client) exchange(token, id string) *localExchange {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s := c.sessions[token]; s != nil {
-		return s.exchanges[id]
+		if x := s.exchanges[id]; x != nil && x.ctx.Err() == nil {
+			return x
+		}
 	}
 	return nil
 }
@@ -130,27 +166,50 @@ func (c *Client) exchange(token, id string) *localExchange {
 func (c *Client) StartKeySync(ctx context.Context, token string) (KeyStatus, error) {
 	if err := c.AccountKeyStatus(token); !errors.Is(err, ErrAccountKeyMissing) {
 		if err == nil {
-			err = errors.New("ключ аккаунта уже существует")
+			err = ErrAccountKeyExists
 		}
 		return KeyStatus{}, err
 	}
-	party, err := newKeyParty()
-	if err != nil {
-		return KeyStatus{}, err
+	x := c.exchange(token, "")
+	if x == nil {
+		var err error
+		x, err = c.prepareExchange(token, "", false, time.Time{})
+		if err != nil {
+			return KeyStatus{}, err
+		}
 	}
-	msg := fileapi.KeyMessage{RequestID: newID(), Public: keysync.Public(party)}
+	if !x.mu.TryLock() {
+		return KeyStatus{}, errors.New("обмен уже обрабатывается в фоне")
+	}
+	defer x.mu.Unlock()
+	ctx, stop := x.operation(ctx)
+	defer stop()
+	if x.id != "" {
+		wire, err := c.getKeySync(ctx, token, x.id)
+		if terminalExchange(wire.Status) {
+			x.stop()
+		}
+		return KeyStatus{ID: x.id, State: wire.Status}, err
+	}
+	msg := fileapi.KeyMessage{RequestID: x.requestID, Public: x.public}
 	var wire fileapi.KeyExchange
-	err = c.keyRequest(ctx, token, http.MethodPost, "", &msg, http.StatusCreated, &wire)
-	if err == nil {
-		if !validation.ValidID(wire.ID) || wire.Status != fileapi.KeyPending || !bytes.Equal(wire.ReceiverPublic, msg.Public) {
-			err = errors.New("invalid key exchange response")
-		} else {
-			err = c.rememberExchange(token, wire.ID, party, false)
-		}
-	}
+	err := c.keyRequest(ctx, token, http.MethodPost, "", &msg, http.StatusCreated, &wire)
 	if err != nil {
-		party.Destroy()
+		if keyRequestRejected(err) {
+			x.stop()
+			return KeyStatus{}, fmt.Errorf("запрос отклонён. Проверьте key-requests: %w", err)
+		}
+		return KeyStatus{}, fmt.Errorf("создание не подтверждено. Повторите key-sync или проверьте key-requests: %w", err)
+	}
+	if !validation.ValidID(wire.ID) || !bytes.Equal(wire.ReceiverPublic, x.public) || !validKeyState(wire.Status) {
+		return KeyStatus{}, errors.New("ответ о создании обмена недействителен. Повторите key-sync или проверьте key-requests")
+	}
+	if err := c.bindExchange(token, wire.ID, x); err != nil {
+		x.stop()
 		return KeyStatus{}, err
+	}
+	if terminalExchange(wire.Status) {
+		x.stop()
 	}
 	return KeyStatus{ID: wire.ID, State: wire.Status}, nil
 }
@@ -162,20 +221,58 @@ func (c *Client) AcceptKeySync(ctx context.Context, token, id string) (KeyStatus
 	if err := c.AccountKeyStatus(token); err != nil {
 		return KeyStatus{}, err
 	}
-	party, err := newKeyParty()
+	x := c.exchange(token, id)
+	if x == nil {
+		list, err := c.KeyRequests(ctx, token)
+		if err != nil {
+			return KeyStatus{}, err
+		}
+		var expiresAt time.Time
+		for _, request := range list {
+			if request.ID == id && request.Status == fileapi.KeyPending && request.Direction == fileapi.KeyIncoming {
+				expiresAt = time.Unix(0, request.ExpiresAt)
+				break
+			}
+		}
+		if expiresAt.IsZero() {
+			return KeyStatus{}, errors.New("нет ожидающего входящего запроса. Для уже принятого обмена без локальной пары выполните key-cancel")
+		}
+		x, err = c.prepareExchange(token, id, true, expiresAt)
+		if err != nil {
+			return KeyStatus{}, err
+		}
+	}
+	if !x.sender {
+		return KeyStatus{}, errors.New("нельзя принять собственный запрос синхронизации")
+	}
+	if !x.mu.TryLock() {
+		return KeyStatus{}, errors.New("обмен уже обрабатывается в фоне")
+	}
+	defer x.mu.Unlock()
+	ctx, stop := x.operation(ctx)
+	defer stop()
+	msg := fileapi.KeyMessage{Public: x.public}
+	err := c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/accept", &msg, http.StatusNoContent, nil)
 	if err != nil {
-		return KeyStatus{}, err
+		if keyRequestRejected(err) {
+			x.stop()
+			return KeyStatus{}, fmt.Errorf("принятие отклонено. Проверьте key-requests: %w", err)
+		}
+		return KeyStatus{}, fmt.Errorf("принятие не подтверждено. Повторите key-accept с тем же ID: %w", err)
 	}
-	msg := fileapi.KeyMessage{Public: keysync.Public(party)}
-	err = c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/accept", &msg, http.StatusNoContent, nil)
-	if err == nil {
-		err = c.rememberExchange(token, id, party, true)
+	return c.keySyncStatus(ctx, token, id, x, false)
+}
+
+func keyRequestRejected(err error) bool {
+	var response *ResponseError
+	if !errors.As(err, &response) {
+		return false
 	}
-	if err != nil {
-		party.Destroy()
-		return KeyStatus{}, err
+	switch response.Status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict:
+		return true
 	}
-	return c.KeySyncStatus(ctx, token, id)
+	return false
 }
 
 func invalidExchangeID() error {
@@ -186,9 +283,7 @@ func (c *Client) getKeySync(ctx context.Context, token, id string) (fileapi.KeyE
 	var wire fileapi.KeyExchange
 	err := c.keyRequest(ctx, token, http.MethodGet, "/"+id, nil, http.StatusOK, &wire)
 	if err == nil {
-		switch wire.Status {
-		case fileapi.KeyPending, fileapi.KeyAccepted, fileapi.KeyTransferred, fileapi.KeyCompleted, fileapi.KeyCancelled, fileapi.KeyExpired:
-		default:
+		if !validKeyState(wire.Status) {
 			return fileapi.KeyExchange{}, errors.New("invalid key exchange state")
 		}
 		if wire.ID != id {
@@ -198,28 +293,57 @@ func (c *Client) getKeySync(ctx context.Context, token, id string) (fileapi.KeyE
 	return wire, err
 }
 
+func validKeyState(state string) bool {
+	switch state {
+	case fileapi.KeyPending, fileapi.KeyAccepted, fileapi.KeyTransferred, fileapi.KeyCompleted, fileapi.KeyCancelled, fileapi.KeyExpired:
+		return true
+	}
+	return false
+}
+
 func (c *Client) KeySyncStatus(ctx context.Context, token, id string) (KeyStatus, error) {
+	return c.exchangeStatus(ctx, token, id, false)
+}
+
+func (c *Client) WaitKeyFingerprint(ctx context.Context, token, id string) (KeyStatus, error) {
+	return c.exchangeStatus(ctx, token, id, true)
+}
+
+func (c *Client) exchangeStatus(ctx context.Context, token, id string, wait bool) (KeyStatus, error) {
 	if !validation.ValidID(id) {
 		return KeyStatus{}, invalidExchangeID()
 	}
 	x := c.exchange(token, id)
-	if x == nil {
-		wire, err := c.getKeySync(ctx, token, id)
-		return KeyStatus{ID: id, State: wire.Status}, err
+	if x != nil && x.mu.TryLock() {
+		defer x.mu.Unlock()
+		ctx, stop := x.operation(ctx)
+		defer stop()
+		return c.keySyncStatus(ctx, token, id, x, wait)
 	}
-	if !x.mu.TryLock() {
+	if wait && x != nil {
 		return KeyStatus{}, errors.New("обмен уже обрабатывается в фоне")
 	}
-	defer x.mu.Unlock()
-	ctx, stop := x.operation(ctx)
-	defer stop()
-	wire, err := c.pollKeySync(ctx, token, id, fileapi.KeyPending)
+	wire, err := c.getKeySync(ctx, token, id)
+	return KeyStatus{ID: id, State: wire.Status}, err
+}
+
+func (c *Client) keySyncStatus(ctx context.Context, token, id string, x *localExchange, wait bool) (KeyStatus, error) {
+	var wire fileapi.KeyExchange
+	var err error
+	if wait {
+		wire, err = c.pollKeySync(ctx, token, id, fileapi.KeyPending)
+	} else {
+		wire, err = c.getKeySync(ctx, token, id)
+	}
 	result := KeyStatus{ID: id, State: wire.Status}
 	if err != nil {
 		return result, err
 	}
 	if terminalExchange(wire.Status) {
 		x.stop()
+		return result, nil
+	}
+	if wire.Status == fileapi.KeyPending {
 		return result, nil
 	}
 	if err := c.checkTranscript(token, x, wire); err != nil {
@@ -284,7 +408,7 @@ func (c *Client) checkTranscript(token string, x *localExchange, wire fileapi.Ke
 	if x.sender {
 		own, peer = peer, own
 	}
-	if !bytes.Equal(own, keysync.Public(x.party)) {
+	if !bytes.Equal(own, x.public) {
 		return errors.New("подменён собственный открытый ключ")
 	}
 	if err := x.party.Group().ValidatePublic(new(big.Int).SetBytes(peer)); err != nil {
@@ -294,51 +418,67 @@ func (c *Client) checkTranscript(token string, x *localExchange, wire fileapi.Ke
 	return nil
 }
 
-// ConfirmKeySync requires the fingerprint obtained directly from the other client.
+// ConfirmKeySync checks the peer fingerprint when a caller supplies it directly.
 func (c *Client) ConfirmKeySync(ctx context.Context, token, id, peerFingerprint string) error {
+	_, err := c.confirmKeySync(ctx, token, id, func(fingerprint string) bool {
+		return subtle.ConstantTimeCompare([]byte(fingerprint), []byte(strings.ToLower(strings.TrimSpace(peerFingerprint)))) == 1
+	})
+	return err
+}
+
+// ConfirmKeyMatch records the user's comparison of both locally displayed fingerprints.
+func (c *Client) ConfirmKeyMatch(ctx context.Context, token, id string, matches bool) (KeyStatus, error) {
+	return c.confirmKeySync(ctx, token, id, func(string) bool { return matches })
+}
+
+func (c *Client) confirmKeySync(ctx context.Context, token, id string, matches func(string) bool) (KeyStatus, error) {
 	if !validation.ValidID(id) {
-		return invalidExchangeID()
+		return KeyStatus{}, invalidExchangeID()
 	}
 	x := c.exchange(token, id)
 	if x == nil {
-		return errors.New("в этом сеансе нет локального обмена")
+		return KeyStatus{}, errors.New("в этом сеансе нет локального обмена")
 	}
 	if !x.mu.TryLock() {
-		return errors.New("обмен уже обрабатывается в фоне")
+		return KeyStatus{}, errors.New("обмен уже обрабатывается в фоне")
 	}
 	defer x.mu.Unlock()
 	ctx, stop := x.operation(ctx)
 	defer stop()
 	if err := ctx.Err(); err != nil {
-		return err
+		return KeyStatus{}, err
 	}
 	if x.transcript == nil {
-		return errors.New("сначала получите отпечаток с помощью key-status")
+		return KeyStatus{}, errors.New("сначала дождитесь локального отпечатка или выполните key-status")
 	}
-	if subtle.ConstantTimeCompare([]byte(keysync.Fingerprint(x.transcript)), []byte(strings.ToLower(strings.TrimSpace(peerFingerprint)))) != 1 {
-		return c.abortKeySync(token, id, x, errors.New("отпечатки не совпали, обмен прерван"))
+	if !matches(keysync.Fingerprint(x.transcript)) {
+		return KeyStatus{}, c.abortKeySync(token, id, x, errors.New("отпечатки не совпали, обмен прерван"))
 	}
 	if x.sender {
 		if x.message.Payload == nil {
 			key, err := c.accountKey(token)
 			if err != nil {
-				return err
+				return KeyStatus{}, err
 			}
 			defer clear(key)
 			x.message, err = keysync.Wrap(x.party, x.peer, x.transcript, key)
 			x.destroyParty()
 			if err != nil {
-				return c.abortKeySync(token, id, x, err)
+				return KeyStatus{}, c.abortKeySync(token, id, x, err)
 			}
 		}
 		if err := c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/payload", &x.message, http.StatusNoContent, nil); err != nil {
-			return err
+			return KeyStatus{}, err
 		}
 	} else if err := c.receiveAccountKey(ctx, token, id, x); err != nil {
-		return err
+		return KeyStatus{}, err
 	}
 	x.stop()
-	return nil
+	state := fileapi.KeyCompleted
+	if x.sender {
+		state = fileapi.KeyTransferred
+	}
+	return KeyStatus{ID: id, State: state}, nil
 }
 
 func (c *Client) receiveAccountKey(ctx context.Context, token, id string, x *localExchange) error {
@@ -367,7 +507,7 @@ func (c *Client) receiveAccountKey(ctx context.Context, token, id string, x *loc
 	}
 	err := c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/complete", nil, http.StatusNoContent, nil)
 	if err != nil {
-		return fmt.Errorf("ключ сохранён, подтверждение сервера не получено: %w", err)
+		return fmt.Errorf("%w. Повторите key-confirm с тем же ID: %w", ErrKeyCompletionUnconfirmed, err)
 	}
 	return nil
 }
@@ -410,6 +550,17 @@ func (c *Client) CancelKeySync(ctx context.Context, token, id string) error {
 	}
 	if x := c.exchange(token, id); x != nil {
 		x.stop()
+		return c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/cancel", nil, http.StatusNoContent, nil)
 	}
-	return c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/cancel", nil, http.StatusNoContent, nil)
+	// A lost create response may leave this ID known only from key-requests.
+	outgoing := c.exchange(token, "")
+	if err := c.keyRequest(ctx, token, http.MethodPost, "/"+id+"/cancel", nil, http.StatusNoContent, nil); err != nil {
+		return err
+	}
+	if outgoing != nil {
+		if wire, err := c.getKeySync(ctx, token, id); err == nil && bytes.Equal(wire.ReceiverPublic, outgoing.public) {
+			outgoing.stop()
+		}
+	}
+	return nil
 }

@@ -206,7 +206,9 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			values[i] = strings.TrimSpace(values[i])
 		}
 		run := func() error {
-			text, err := executeKey(ctx, client, token, command, values)
+			text, err := executeKey(ctx, client, token, command, values, func(progress string) {
+				c.print("%s\n", progress)
+			})
 			if text != "" {
 				c.print("%s\n", text)
 			}
@@ -359,7 +361,7 @@ func (c *console) launch(command string, run func() error) {
 			c.print("%s: предупреждение: %v\n", command, err)
 		} else if err != nil {
 			c.print("%s: %v\n", command, err)
-		} else {
+		} else if command != "key-confirm" {
 			c.print("%s: готово.\n", command)
 		}
 	})

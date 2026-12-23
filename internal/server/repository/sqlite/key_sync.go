@@ -53,9 +53,12 @@ func (tx KeySyncTx) Insert(login, id, request string, receiver int64, public []b
 	return err
 }
 
-func (tx KeySyncTx) Pending(login string, sid, now int64) ([]fileapi.KeyExchange, error) {
-	rows, err := tx.Query(`SELECT id,state,expires_at FROM key_exchanges WHERE login=?
-		AND state='pending' AND receiver<>? AND expires_at>? ORDER BY created_at,id`, login, sid, now)
+func (tx KeySyncTx) Active(login string, sid, now int64) ([]fileapi.KeyExchange, error) {
+	rows, err := tx.Query(`SELECT id,state,expires_at,CASE
+		WHEN receiver=? THEN ? WHEN sender=? OR state='pending' THEN ? ELSE ? END
+		FROM key_exchanges WHERE login=? AND state IN ('pending','accepted','transferred')
+		AND expires_at>? ORDER BY created_at,id`, sid, fileapi.KeyOutgoing, sid,
+		fileapi.KeyIncoming, fileapi.KeyOtherSession, login, now)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +66,7 @@ func (tx KeySyncTx) Pending(login string, sid, now int64) ([]fileapi.KeyExchange
 	result := []fileapi.KeyExchange{}
 	for rows.Next() {
 		var x fileapi.KeyExchange
-		if err := rows.Scan(&x.ID, &x.Status, &x.ExpiresAt); err != nil {
+		if err := rows.Scan(&x.ID, &x.Status, &x.ExpiresAt, &x.Direction); err != nil {
 			return nil, err
 		}
 		result = append(result, x)

@@ -520,7 +520,7 @@ func TestPublicationUnknownWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, command := range []string{"status", "operations", "cancel"} {
-		r := execute(t.Context(), client, &task{command: command}, token, []string{id})
+		r := execute(t.Context(), client, &task{command: command}, token, []string{id}, nil)
 		if r.kind != warning || r.err != nil || !strings.Contains(r.text, "результат публикации неизвестен") {
 			t.Fatalf("%s: %+v", command, r)
 		}

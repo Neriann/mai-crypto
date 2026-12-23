@@ -259,6 +259,12 @@ func (u *terminal) submit(v string) {
 			}
 		}
 		return
+	case confirmationLabel:
+		v = strings.ToLower(v)
+		if v != "yes" && v != "no" {
+			u.hint = "Введите yes или no после сравнения отпечатков"
+			return
+		}
 	case exchangeLabel:
 		if !validation.ValidID(v) {
 			u.hint = "ID обмена · 32 строчные hex-цифры"

@@ -94,7 +94,7 @@ func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage
 		return nil, err
 	}
 	if action == "list" {
-		return tx.Pending(login, sid, now.UnixNano())
+		return tx.Active(login, sid, now.UnixNano())
 	}
 	if action == "create" {
 		return createKeyExchange(tx, login, sid, msg, now)
@@ -106,7 +106,7 @@ func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage
 	if err != nil {
 		return nil, err
 	}
-	if sid != x.Receiver && sid != x.Sender && !(action == "accept" && x.Status == fileapi.KeyPending) {
+	if sid != x.Receiver && sid != x.Sender && action != "cancel" && !(action == "accept" && x.Status == fileapi.KeyPending) {
 		return nil, domain.ErrNotFound
 	}
 	if x.ExpiresAt <= now.UnixNano() && !keyExchangeEnded(x.Status) {

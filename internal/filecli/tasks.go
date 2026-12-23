@@ -30,6 +30,7 @@ func (t *task) label() string {
 }
 
 type outcome struct {
+	update                  bool
 	job                     *task
 	token, user, name, text string
 	kind                    tone
@@ -121,7 +122,12 @@ func (u *terminal) start(command string, args []string) {
 	u.note(muted, "… "+t.label()+" "+t.path)
 	token := u.token
 	go func() {
-		r := execute(fileclient.WithProgress(ctx, &t.progress), u.client, t, token, args)
+		r := execute(fileclient.WithProgress(ctx, &t.progress), u.client, t, token, args, func(progress string) {
+			select {
+			case u.results <- outcome{job: t, text: progress, update: true}:
+			case <-ctx.Done():
+			}
+		})
 		// Local interruption and remote cancellation are distinct outcomes.
 		if op := t.progress.Operation(); ctx.Err() != nil && op.ID != "" && r.err != nil && u.ctx.Err() == nil {
 			r = operation(u.ctx, u.client, t, token, op.ID, true)
@@ -188,10 +194,10 @@ func newestOperationsFirst(list []fileapi.Operation) {
 	slices.SortStableFunc(list, func(a, b fileapi.Operation) int { return cmp.Compare(operationTime(b), operationTime(a)) })
 }
 
-func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a []string) outcome {
+func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a []string, notify func(string)) outcome {
 	r := outcome{job: t}
 	if _, ok := keyFields[t.command]; ok {
-		r.text, r.err = executeKey(ctx, c, token, t.command, a)
+		r.text, r.err = executeKey(ctx, c, token, t.command, a, notify)
 		return r
 	}
 	switch t.command {
@@ -259,6 +265,10 @@ func (u *terminal) finish(r outcome) {
 	if i < 0 {
 		return
 	}
+	if r.update {
+		u.note(accent, r.text)
+		return
+	}
 	u.jobs = slices.Delete(u.jobs, i, i+1)
 	t.cancel()
 	if r.name != "" {
@@ -272,7 +282,7 @@ func (u *terminal) finish(r outcome) {
 		switch {
 		case r.err == nil:
 			r.kind = success
-		case errors.Is(r.err, fileclient.ErrPublicationUnknown):
+		case errors.Is(r.err, fileclient.ErrPublicationUnknown), errors.Is(r.err, fileclient.ErrKeyCompletionUnconfirmed):
 			r.kind = warning
 		case errors.Is(r.err, fileclient.ErrCancelled):
 			r.kind = warning
@@ -287,7 +297,7 @@ func (u *terminal) finish(r outcome) {
 			r.kind = failure
 		}
 	}
-	if r.err != nil && !errors.Is(r.err, context.Canceled) {
+	if r.err != nil && (!errors.Is(r.err, context.Canceled) || errors.Is(r.err, fileclient.ErrKeyCompletionUnconfirmed)) {
 		r.text = strings.TrimSpace(r.text + " " + r.err.Error())
 	}
 	if r.text == "" {

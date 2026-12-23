@@ -97,6 +97,7 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 	}
 	_, err = outsider.KeySyncStatus(ctx, foreign, id)
 	httpError(err, 404)
+	httpError(outsider.CancelKeySync(ctx, foreign, id), http.StatusNotFound)
 	_, err = unbound.KeySyncStatus(ctx, third, id)
 	httpError(err, 404)
 	own, err := a.AcceptKeySync(ctx, ta, id)
@@ -220,11 +221,29 @@ func TestKeySyncMismatchAndCancellation(t *testing.T) {
 	id = request.ID
 	pollCtx, bounded := context.WithTimeout(ctx, 3*time.Second)
 	defer bounded()
+	polling := make(chan struct{})
+	original := b.http.Transport
+	b.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		reply, err := original.RoundTrip(r)
+		if r.Method == http.MethodGet && r.URL.Path == fileapi.KeyExchanges+"/"+id {
+			select {
+			case <-polling:
+			default:
+				close(polling)
+			}
+		}
+		return reply, err
+	})
 	done := make(chan error, 1)
 	go func() {
-		_, err := b.KeySyncStatus(pollCtx, tb, id)
+		_, err := b.WaitKeyFingerprint(pollCtx, tb, id)
 		done <- err
 	}()
+	select {
+	case <-polling:
+	case <-pollCtx.Done():
+		t.Fatal("receiver did not start polling")
+	}
 	check(t, b.CancelKeySync(ctx, tb, id))
 	check(t, b.CancelKeySync(ctx, tb, id))
 	select {
