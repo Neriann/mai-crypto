@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -48,7 +49,10 @@ func (a Auth) Register(login, password string) error {
 	return a.store.SaveAccount(login, record)
 }
 
-func (a Auth) Authenticate(login, password string) (fileapi.Session, error) {
+func (a Auth) Authenticate(ctx context.Context, login, password string) (fileapi.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return fileapi.Session{}, err
+	}
 	record, err := a.store.Account(login)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -58,9 +62,15 @@ func (a Auth) Authenticate(login, password string) (fileapi.Session, error) {
 	case len(record) != passwordRecordSize && len(record) != accountRecordSize:
 		return fileapi.Session{}, errors.New("invalid account record")
 	}
+	if err := ctx.Err(); err != nil {
+		return fileapi.Session{}, err
+	}
 	hash := passwordHash(password, record[:PasswordSaltSize])
 	if subtle.ConstantTimeCompare(hash, record[PasswordSaltSize:passwordRecordSize]) != 1 || err != nil {
 		return fileapi.Session{}, domain.ErrCredentials
+	}
+	if err := ctx.Err(); err != nil {
+		return fileapi.Session{}, err
 	}
 	return a.store.Issue(login, "")
 }

@@ -7,19 +7,32 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
+	"time"
 
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
+	"coursework/internal/server/loginlimit"
 	"coursework/internal/server/service"
 )
 
 type Server struct {
-	store *filestore.Store
-	auth  service.Auth
+	store      *filestore.Store
+	auth       service.Auth
+	loginLimit *loginlimit.LoginAttemptLimiter
+	loginLogMu sync.Mutex
+	loginLogs  map[string]time.Time
 }
 
 func New(store *filestore.Store) http.Handler {
-	s := &Server{store: store, auth: service.NewAuth(store)}
+	return newHandler(store, service.NewAuth(store))
+}
+
+func newHandler(store *filestore.Store, auth service.Auth) http.Handler {
+	s := &Server{
+		store: store, auth: auth, loginLimit: loginlimit.New(),
+		loginLogs: make(map[string]time.Time),
+	}
 	mux := http.NewServeMux()
 	(KeySyncHandler{Service: store.KeySync()}).routes(mux)
 	mux.HandleFunc("POST "+fileapi.Register, func(w http.ResponseWriter, r *http.Request) {

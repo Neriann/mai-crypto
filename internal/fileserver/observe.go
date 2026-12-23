@@ -40,10 +40,16 @@ func observe(next http.Handler) http.Handler {
 		id := hex.EncodeToString(random[:])
 		w.Header().Set("X-Request-ID", id)
 		response := &requestResponse{ResponseWriter: w}
-		slog.DebugContext(r.Context(), "http request received", "request_id", id, "method", r.Method)
+		if r.Method != http.MethodPost || r.URL.Path != fileapi.Login {
+			slog.DebugContext(r.Context(), "http request received", "request_id", id, "method", r.Method)
+		}
 		defer func() {
 			failure := recover()
 			status := response.status
+			// Login rejections are logged by the handler with sampling.
+			if status == http.StatusTooManyRequests && r.Pattern == "POST "+fileapi.Login && failure == nil {
+				return
+			}
 			if status == 0 {
 				status = http.StatusOK
 				if failure != nil {

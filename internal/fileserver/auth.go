@@ -4,11 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
+	"time"
 
 	"coursework/internal/domain"
 	"coursework/internal/fileapi"
+	"coursework/internal/server/loginlimit"
 	"coursework/internal/validation"
 )
 
@@ -29,8 +34,68 @@ func (s *Server) credentials(w http.ResponseWriter, r *http.Request, register bo
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	pair, err := s.auth.Authenticate(input.Login, input.Password)
+	if r.Context().Err() != nil {
+		fail(w, http.StatusRequestTimeout, "login request canceled")
+		return
+	}
+	attempt, rejected := s.loginLimit.Reserve(clientIP(r.RemoteAddr), input.Login)
+	if attempt == nil {
+		seconds := int((rejected.RetryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		s.logLoginLimit(w, r, "login request rejected", string(rejected.Reason),
+			"status", http.StatusTooManyRequests, "retry_after", seconds)
+		fail(w, http.StatusTooManyRequests, "Слишком много попыток входа. Повторите попытку позже.")
+		return
+	}
+	pair, err := s.authenticate(w, r, input, attempt)
+	if r.Context().Err() != nil {
+		fail(w, http.StatusRequestTimeout, "login request canceled")
+		return
+	}
 	s.sessionResponse(w, pair, err)
+}
+
+func clientIP(remote string) string {
+	if addr, err := netip.ParseAddrPort(remote); err == nil {
+		return addr.Addr().Unmap().WithZone("").String()
+	}
+	if addr, err := netip.ParseAddr(remote); err == nil {
+		return addr.Unmap().WithZone("").String()
+	}
+	// Requests without a TCP peer share one limit, including in-process transports.
+	return "unknown"
+}
+
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, input fileapi.Credentials, attempt *loginlimit.Attempt) (fileapi.Session, error) {
+	result := loginlimit.NoResult
+	defer func() {
+		if attempt.Finish(result) {
+			s.logLoginLimit(w, r, "temporary login block started", "block_started")
+		}
+	}()
+	pair, err := s.auth.Authenticate(r.Context(), input.Login, input.Password)
+	switch {
+	case errors.Is(err, domain.ErrCredentials):
+		result = loginlimit.InvalidCredentials
+	case err == nil:
+		result = loginlimit.Success
+	}
+	return pair, err
+}
+
+const loginLogInterval = 10 * time.Second
+
+func (s *Server) logLoginLimit(w http.ResponseWriter, r *http.Request, message, reason string, extra ...any) {
+	s.loginLogMu.Lock()
+	now := time.Now()
+	if now.Before(s.loginLogs[reason]) {
+		s.loginLogMu.Unlock()
+		return
+	}
+	s.loginLogs[reason] = now.Add(loginLogInterval)
+	s.loginLogMu.Unlock()
+	attrs := []any{"reason", reason, "request_id", w.Header().Get("X-Request-ID")}
+	slog.WarnContext(r.Context(), message, append(attrs, extra...)...)
 }
 
 func (s *Server) issue(w http.ResponseWriter, refresh string) {
