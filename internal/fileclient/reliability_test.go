@@ -7,6 +7,7 @@ import (
 	"coursework/internal/filecrypt"
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 	"encoding/json"
 	"errors"
 	"io"
@@ -74,7 +75,7 @@ func TestLostReplyAndResume(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		c := isolated(t)
 		dir := t.TempDir()
-		s, e := filestore.Open(dir)
+		s, e := teststore.New(t).Open(dir)
 		check(t, e)
 		defer s.Close()
 		check(t, s.SaveAccount("u", make([]byte, 48)))
@@ -257,9 +258,10 @@ func TestDownloadRestart(t *testing.T) {
 }
 
 func TestRegistrationBeforeEncryption(t *testing.T) {
+	database := teststore.New(t)
 	c := isolated(t)
 	dir := t.TempDir()
-	s, e := filestore.Open(dir)
+	s, e := database.Open(dir)
 	check(t, e)
 	defer func() { s.Close() }()
 	check(t, s.SaveAccount("u", make([]byte, 48)))
@@ -318,7 +320,7 @@ func TestRegistrationBeforeEncryption(t *testing.T) {
 	path := filepath.Join(c.folder(token), id+".bin")
 	saved, e := os.ReadFile(path)
 	check(t, e)
-	s, e = filestore.Open(dir)
+	s, e = database.Open(dir)
 	check(t, e)
 	c, e = New(c.base)
 	check(t, e)
@@ -347,7 +349,7 @@ func TestRegistrationBeforeEncryption(t *testing.T) {
 
 func TestCancelDuringPreparation(t *testing.T) {
 	c := isolated(t)
-	s, e := filestore.Open(t.TempDir())
+	s, e := teststore.New(t).Open(t.TempDir())
 	check(t, e)
 	defer s.Close()
 	check(t, s.SaveAccount("u", make([]byte, 48)))

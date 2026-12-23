@@ -58,7 +58,7 @@ func (s *Store) expire(user string, o fileapi.Operation, claim string) (fileapi.
 	if o.Status != fileapi.Pending || len(s.active[key]) != 0 || len(s.downloads[key]) != 0 || o.UpdatedAt > s.now().Add(-timeout).UnixNano() {
 		return o, nil
 	}
-	// A link may have succeeded before SQLite committed the upload.
+	// A link may have succeeded before PostgreSQL committed the upload.
 	if o.Type == fileapi.Upload {
 		if e := s.reconcile(user, o); e != nil {
 			return o, e

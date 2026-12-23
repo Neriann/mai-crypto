@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"syscall"
 
-	"github.com/mattn/go-sqlite3"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func (s *Store) transition(id, status string) {
@@ -18,7 +18,17 @@ type startupError struct {
 	cause error
 }
 
-func (e *startupError) Error() string { return e.stage + ": " + e.cause.Error() }
+type startupDetail string
+
+func (e startupDetail) Error() string { return string(e) }
+
+func (e *startupError) Error() string {
+	var detail startupDetail
+	if errors.As(e.cause, &detail) {
+		return e.stage + ": " + detail.Error()
+	}
+	return e.stage
+}
 func (e *startupError) Unwrap() error { return e.cause }
 
 // LogErrorAttrs describes storage failures without including paths or driver messages.
@@ -30,9 +40,13 @@ func LogErrorAttrs(err error) []any {
 		err = startup.cause
 	}
 	attrs = append(attrs, "error_type", fmt.Sprintf("%T", err))
-	var db sqlite3.Error
+	var detail startupDetail
+	if errors.As(err, &detail) {
+		attrs = append(attrs, "error", detail.Error())
+	}
+	var db *pgconn.PgError
 	if errors.As(err, &db) {
-		return append(attrs, "error", db.Code.Error(), "sqlite_code", int(db.Code), "sqlite_extended_code", int(db.ExtendedCode))
+		return append(attrs, "sqlstate", db.Code)
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {

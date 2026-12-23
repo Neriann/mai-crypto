@@ -2,7 +2,7 @@ package fileserver
 
 import (
 	"coursework/internal/filestore"
-	"database/sql"
+	"coursework/internal/teststore"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +23,7 @@ func (w gatedResponse) Write(p []byte) (int, error) {
 	return w.ResponseRecorder.Write(p)
 }
 func TestCancelOtherSessionDownload(t *testing.T) {
-	s, e := filestore.Open(t.TempDir())
+	s, e := teststore.New(t).Open(t.TempDir())
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -64,8 +64,9 @@ func TestCancelOtherSessionDownload(t *testing.T) {
 }
 
 func TestExpiredHTTP(t *testing.T) {
+	database := teststore.New(t)
 	dir := t.TempDir()
-	s, e := filestore.Open(dir)
+	s, e := database.Open(dir)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -80,11 +81,7 @@ func TestExpiredHTTP(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	db, e := sql.Open("sqlite3", dir+"/state.db")
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer db.Close()
+	db := database.Connect(t)
 	if _, e = db.Exec("UPDATE operations SET updated_at=1"); e != nil {
 		t.Fatal(e)
 	}

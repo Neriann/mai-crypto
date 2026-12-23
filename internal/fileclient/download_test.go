@@ -18,6 +18,7 @@ import (
 	"coursework/internal/filecrypt"
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 )
 
 type downloadCase struct {
@@ -34,7 +35,7 @@ func setupDownload(t *testing.T) *downloadCase {
 
 func setupDownloadWithTimeout(t *testing.T, timeout time.Duration) *downloadCase {
 	c := isolated(t)
-	s, e := filestore.OpenWithPublicationTimeout(t.TempDir(), timeout)
+	s, e := teststore.New(t).OpenWithPublicationTimeout(t.TempDir(), timeout)
 	check(t, e)
 	t.Cleanup(func() { s.Close() })
 	check(t, s.SaveAccount("u", make([]byte, 48)))

@@ -19,14 +19,15 @@ import (
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
 	"coursework/internal/server/service"
+	"coursework/internal/teststore"
 )
 
 func setupKeyRetry(t *testing.T) (*filestore.Store, http.Handler, *Client, string, *Client, string) {
 	t.Helper()
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	check(t, err)
 	t.Cleanup(func() { store.Close() })
-	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "alice", "test-password"))
 	h := fileserver.New(store)
 	a, ta := initializationClient(t, store, h, "alice")
 	b, tb := initializationClient(t, store, h, "alice")
@@ -35,7 +36,7 @@ func setupKeyRetry(t *testing.T) (*filestore.Store, http.Handler, *Client, strin
 	return store, h, a, ta, b, tb
 }
 
-// Lose the result at the command deadline, optionally after SQLite committed.
+// Lose the result at the command deadline, optionally after PostgreSQL committed.
 func loseKeyRequest(t *testing.T, c *Client, route string, forward bool, call func(context.Context) error) []byte {
 	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())

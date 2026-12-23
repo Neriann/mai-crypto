@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -18,12 +19,14 @@ import (
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
 	"coursework/internal/server/service"
+	"coursework/internal/teststore"
 )
 
 func TestAccountKeySyncAndFileTransfer(t *testing.T) {
+	database := teststore.New(t)
 	ctx := t.Context()
 	dir := t.TempDir()
-	store, err := filestore.Open(dir)
+	store, err := database.Open(dir)
 	check(t, err)
 	defer store.Close()
 	handler := fileserver.New(store)
@@ -52,7 +55,7 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 		})
 		return c, pair.Token
 	}
-	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "alice", "test-password"))
 	check(t, store.SaveAccount("bob", make([]byte, 48)))
 	a, ta := connect(filepath.Join(t.TempDir(), "a"), "alice")
 	b, tb := connect(filepath.Join(t.TempDir(), "b"), "alice")
@@ -62,6 +65,31 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 	key, err := a.accountKey(ta)
 	check(t, err)
 	defer clear(key)
+	assertNoKey := func(data []byte) {
+		t.Helper()
+		if bytes.Contains(data, key) || bytes.Contains(data, []byte(base64.StdEncoding.EncodeToString(key))) ||
+			bytes.Contains(data, []byte(hex.EncodeToString(key))) {
+			t.Fatal("clear account key exposed")
+		}
+	}
+	db := database.Connect(t)
+	assertDatabase := func() {
+		rows, err := db.QueryContext(ctx, `
+            SELECT to_jsonb(t)::text FROM users t UNION ALL
+            SELECT to_jsonb(t)::text FROM sessions t UNION ALL
+            SELECT to_jsonb(t)::text FROM refresh_tokens t UNION ALL
+            SELECT to_jsonb(t)::text FROM operations t UNION ALL
+            SELECT to_jsonb(t)::text FROM protection t UNION ALL
+            SELECT to_jsonb(t)::text FROM key_exchanges t`)
+		check(t, err)
+		defer rows.Close()
+		for rows.Next() {
+			var data []byte
+			check(t, rows.Scan(&data))
+			assertNoKey(data)
+		}
+		check(t, rows.Err())
+	}
 	if err := a.InitAccountKey(ctx, ta); err == nil {
 		t.Fatal("overwrote the existing key")
 	}
@@ -127,6 +155,7 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 	if err := b.AccountKeyStatus(tb); !errors.Is(err, ErrAccountKeyMissing) {
 		t.Fatalf("received a key before confirmation: %v", err)
 	}
+	assertDatabase()
 	msg := fileapi.KeyMessage{Nonce: wire.Nonce, Payload: wire.Payload}
 	replay := func(message fileapi.KeyMessage) error {
 		return a.keyRequest(ctx, ta, "POST", "/"+id+"/payload", &message, http.StatusNoContent, nil)
@@ -166,14 +195,9 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 		}
 	}
 	check(t, store.Close())
-	assertNoKey := func(data []byte) {
-		t.Helper()
-		if bytes.Contains(data, key) || bytes.Contains(data, []byte(base64.StdEncoding.EncodeToString(key))) {
-			t.Fatal("clear account key exposed")
-		}
-	}
 	assertNoKey(observed.Bytes())
-	for _, name := range []string{"state.db", "files/alice/macguffin", "files/alice/magenta"} {
+	assertDatabase()
+	for _, name := range []string{"rotation.key", "files/alice/macguffin", "files/alice/magenta"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		check(t, err)
 		assertNoKey(data)
@@ -181,10 +205,10 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 }
 
 func TestKeySyncMismatchAndCancellation(t *testing.T) {
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	check(t, err)
 	defer store.Close()
-	check(t, service.NewAuth(store).Register("u", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "u", "test-password"))
 	h := fileserver.New(store)
 	connect := func() (*Client, string) {
 		c := isolated(t)
@@ -259,10 +283,10 @@ func TestKeySyncMismatchAndCancellation(t *testing.T) {
 }
 
 func TestAccountKeyInitializationIsAtomic(t *testing.T) {
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	check(t, err)
 	defer store.Close()
-	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "alice", "test-password"))
 	h := fileserver.New(store)
 	a, ta := initializationClient(t, store, h, "alice")
 	b, tb := initializationClient(t, store, h, "alice")
@@ -302,12 +326,13 @@ func TestAccountKeyInitializationIsAtomic(t *testing.T) {
 }
 
 func TestAccountKeyInitializationRecoversLostReply(t *testing.T) {
+	database := teststore.New(t)
 	ctx := t.Context()
 	dir := t.TempDir()
-	store, err := filestore.Open(dir)
+	store, err := database.Open(dir)
 	check(t, err)
 	t.Cleanup(func() { store.Close() })
-	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "alice", "test-password"))
 	h := fileserver.New(store)
 	a, token := initializationClient(t, store, h, "alice")
 	forward := a.http.Transport
@@ -336,7 +361,7 @@ func TestAccountKeyInitializationRecoversLostReply(t *testing.T) {
 	check(t, err)
 	defer clear(candidate)
 	check(t, store.Close())
-	store, err = filestore.Open(dir)
+	store, err = database.Open(dir)
 	check(t, err)
 	h = fileserver.New(store)
 
@@ -363,10 +388,10 @@ func TestAccountKeyInitializationRecoversLostReply(t *testing.T) {
 }
 
 func TestLegacyAccountCannotInitializeAnotherKey(t *testing.T) {
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	check(t, err)
 	defer store.Close()
-	check(t, service.NewAuth(store).Register("new-account", "test-password"))
+	check(t, service.NewAuth(store).Register(t.Context(), "new-account", "test-password"))
 	record, err := store.Account("new-account")
 	check(t, err)
 	check(t, store.SaveAccount("legacy", record[:len(record)-fileapi.AccountKeyInitIDSize]))

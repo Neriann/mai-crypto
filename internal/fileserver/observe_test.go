@@ -12,11 +12,11 @@ import (
 	"testing"
 
 	"coursework/internal/fileapi"
-	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 )
 
 func TestRequestLogsExcludeSecrets(t *testing.T) {
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

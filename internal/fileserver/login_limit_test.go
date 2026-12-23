@@ -22,6 +22,7 @@ import (
 	"coursework/internal/filecrypt"
 	"coursework/internal/filestore"
 	"coursework/internal/server/service"
+	"coursework/internal/teststore"
 )
 
 const wrongPassword = "incorrect-password"
@@ -32,24 +33,24 @@ type loginTestStore struct {
 	readAccount  func(string) ([]byte, error)
 }
 
-func (s *loginTestStore) Account(login string) ([]byte, error) {
+func (s *loginTestStore) AccountContext(ctx context.Context, login string) ([]byte, error) {
 	s.accountReads.Add(1)
 	if s.readAccount != nil {
 		return s.readAccount(login)
 	}
-	return s.Store.Account(login)
+	return s.Store.AccountContext(ctx, login)
 }
 
 func loginTestHandler(t *testing.T) (*loginTestStore, http.Handler) {
 	t.Helper()
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
 	repository := &loginTestStore{Store: store}
 	auth := service.NewAuth(repository)
-	if err := auth.Register("alice", password); err != nil {
+	if err := auth.Register(t.Context(), "alice", password); err != nil {
 		t.Fatal(err)
 	}
 	return repository, newHandler(store, auth)

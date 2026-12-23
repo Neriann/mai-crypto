@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"context"
+	"coursework/internal/domain"
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
 	"coursework/internal/server/loginlimit"
@@ -42,7 +44,7 @@ func newHandler(store *filestore.Store, auth service.Auth) http.Handler {
 		s.credentials(w, r, false)
 	})
 	mux.HandleFunc("POST "+fileapi.Logout, s.logout)
-	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, bearer(r)) })
+	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, r) })
 	mux.HandleFunc("POST "+fileapi.Operations, s.withLogin(s.registerOperation))
 	mux.HandleFunc("GET "+fileapi.Operations, s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Operations+"/{id}", s.withLogin(s.operations))
@@ -59,8 +61,12 @@ func newHandler(store *filestore.Store, auth service.Auth) http.Handler {
 func (s *Server) withLogin(action func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		login, ok := s.login(r)
-		if !ok {
+		login, err := s.auth.Login(r.Context(), bearer(r))
+		if err != nil && !errors.Is(err, domain.ErrUnauthorized) {
+			storeError(w, err)
+			return
+		}
+		if err != nil {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			fail(w, http.StatusUnauthorized, "authorization required")
 			return
@@ -149,6 +155,14 @@ func storeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, filestore.ErrDraining):
 		fail(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, context.Canceled):
+		fail(w, http.StatusRequestTimeout, "request canceled")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, domain.ErrDatabaseUnavailable), errors.Is(err, domain.ErrTransactionRetry):
+		slog.Warn("storage temporarily unavailable", append([]any{"request_id", w.Header().Get("X-Request-ID")}, filestore.LogErrorAttrs(err)...)...)
+		fail(w, http.StatusServiceUnavailable, "storage temporarily unavailable")
+	case errors.Is(err, domain.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		fail(w, http.StatusUnauthorized, "authorization required")
 	case errors.Is(err, filestore.ErrName), errors.Is(err, filestore.ErrEmpty):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, filestore.ErrExpired):

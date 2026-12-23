@@ -163,7 +163,7 @@ func (s *Store) PublishDownload(user, id, action, ticket, sum string) (fileapi.O
 	if claim != "" && claim != ticket {
 		return o, ErrConflict
 	}
-	previous := o.Status
+	previous, previousClaim := o.Status, claim
 	switch action {
 	case "prepare":
 		if claim != "" {
@@ -182,7 +182,7 @@ func (s *Store) PublishDownload(user, id, action, ticket, sum string) (fileapi.O
 	default:
 		return o, ErrName
 	}
-	e = s.journal().SavePublication(user, id, claim, o.Status, sum, s.now().UnixNano())
+	e = s.journal().SavePublication(user, id, claim, o.Status, sum, previousClaim, previous, s.now().UnixNano())
 	if e != nil {
 		return o, e
 	}

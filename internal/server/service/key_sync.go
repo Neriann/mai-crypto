@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -12,18 +13,25 @@ import (
 
 	"coursework/internal/domain"
 	"coursework/internal/fileapi"
-	"coursework/internal/server/repository/sqlite"
+	"coursework/internal/server/repository"
 	"coursework/internal/validation"
 )
 
-type KeySyncService struct{ Repository sqlite.KeySyncRepository }
+type KeySyncService struct{ Repository repository.KeySync }
 
 var (
 	ErrKeyMessage       = errors.New("invalid key exchange message")
 	ErrLegacyAccountKey = errors.New("unknown initialization state for legacy account")
 )
 
-func (s KeySyncService) InitAccountKey(access, id string) error {
+func (s KeySyncService) InitAccountKey(ctx context.Context, access, id string) error {
+	_, err := retryTransaction(ctx, func() (struct{}, error) {
+		return struct{}{}, s.initAccountKey(ctx, access, id)
+	})
+	return err
+}
+
+func (s KeySyncService) initAccountKey(ctx context.Context, access, id string) error {
 	if !validation.ValidID(id) {
 		return ErrKeyMessage
 	}
@@ -33,7 +41,7 @@ func (s KeySyncService) InitAccountKey(access, id string) error {
 		return ErrKeyMessage
 	}
 
-	tx, err := s.Repository.Begin()
+	tx, err := s.Repository.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -67,19 +75,25 @@ func (s KeySyncService) InitAccountKey(access, id string) error {
 	return tx.Commit()
 }
 
-func (s KeySyncService) Expire() error {
-	ids, err := s.Repository.Expire(time.Now().UnixNano())
+func (s KeySyncService) Expire(ctx context.Context) error {
+	ids, err := s.Repository.Expire(ctx, time.Now().UnixNano())
 	for _, id := range ids {
 		slog.Info("key exchange state changed", "exchange_id", id, "state", fileapi.KeyExpired)
 	}
 	return err
 }
 
-func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage) (any, error) {
+func (s KeySyncService) Handle(ctx context.Context, access, action, id string, msg fileapi.KeyMessage) (any, error) {
+	return retryTransaction(ctx, func() (any, error) {
+		return s.handle(ctx, access, action, id, msg)
+	})
+}
+
+func (s KeySyncService) handle(ctx context.Context, access, action, id string, msg fileapi.KeyMessage) (any, error) {
 	if action != "create" && action != "list" && !validation.ValidID(id) {
 		return nil, ErrKeyMessage
 	}
-	tx, err := s.Repository.Begin()
+	tx, err := s.Repository.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +111,7 @@ func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage
 		return tx.Active(login, sid, now.UnixNano())
 	}
 	if action == "create" {
-		return createKeyExchange(tx, login, sid, msg, now)
+		return createKeyExchange(tx, login, sid, msg)
 	}
 	x, err := tx.Get(login, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -109,7 +123,7 @@ func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage
 	if sid != x.Receiver && sid != x.Sender && action != "cancel" && !(action == "accept" && x.Status == fileapi.KeyPending) {
 		return nil, domain.ErrNotFound
 	}
-	if x.ExpiresAt <= now.UnixNano() && !keyExchangeEnded(x.Status) {
+	if x.ExpiresAt <= time.Now().UnixNano() && !keyExchangeEnded(x.Status) {
 		if err := tx.End(id, fileapi.KeyExpired); err != nil {
 			return nil, err
 		}
@@ -142,10 +156,14 @@ func (s KeySyncService) Handle(access, action, id string, msg fileapi.KeyMessage
 	return x.KeyExchange, nil
 }
 
-func createKeyExchange(tx sqlite.KeySyncTx, login string, sid int64, msg fileapi.KeyMessage, now time.Time) (fileapi.KeyExchange, error) {
+func createKeyExchange(tx repository.KeySyncTx, login string, sid int64, msg fileapi.KeyMessage) (fileapi.KeyExchange, error) {
 	if !validation.ValidID(msg.RequestID) || len(msg.Public) != fileapi.DHPublicSize {
 		return fileapi.KeyExchange{}, ErrKeyMessage
 	}
+	if err := tx.LockAccount(login); err != nil {
+		return fileapi.KeyExchange{}, err
+	}
+	now := time.Now()
 	x, err := tx.ByRequest(sid, msg.RequestID)
 	if err == nil {
 		if !bytes.Equal(x.ReceiverPublic, msg.Public) {
@@ -184,7 +202,7 @@ func keyExchangeEnded(state string) bool {
 	return state == fileapi.KeyCompleted || state == fileapi.KeyExpired || state == fileapi.KeyCancelled
 }
 
-func advanceKeyExchange(tx sqlite.KeySyncTx, x sqlite.KeyExchangeRow, sid int64, action string, msg fileapi.KeyMessage) (string, error) {
+func advanceKeyExchange(tx repository.KeySyncTx, x repository.KeyExchangeRow, sid int64, action string, msg fileapi.KeyMessage) (string, error) {
 	switch action {
 	case "accept":
 		if len(msg.Public) != fileapi.DHPublicSize {

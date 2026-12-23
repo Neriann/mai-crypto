@@ -1,7 +1,6 @@
 package fileclient
 
 import (
-	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,18 +11,17 @@ import (
 
 	"coursework/internal/fileapi"
 	"coursework/internal/fileserver"
-	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 )
 
 func TestExpiredClientRecords(t *testing.T) {
+	database := teststore.New(t)
 	c := isolated(t)
 	dir := t.TempDir()
-	s, e := filestore.Open(dir)
+	s, e := database.Open(dir)
 	check(t, e)
 	defer s.Close()
-	db, e := sql.Open("sqlite3", dir+"/state.db")
-	check(t, e)
-	defer db.Close()
+	db := database.Connect(t)
 	check(t, s.SaveAccount("u", make([]byte, 48)))
 	check(t, s.Save("u", "source", []byte("original")))
 	pair, e := s.Issue("u", "")
@@ -57,7 +55,7 @@ func TestExpiredClientRecords(t *testing.T) {
 					check(t, s.RegisterDownload("u", id, op.Name))
 					check(t, saveRecord(path, downloadPlan{Operation: op, Destination: dest, Algorithm: "magenta"}))
 				}
-				_, e := db.Exec("UPDATE operations SET updated_at=1 WHERE id=?", id)
+				_, e := db.Exec("UPDATE operations SET updated_at=1 WHERE id=$1", id)
 				check(t, e)
 				switch command {
 				case "resume":

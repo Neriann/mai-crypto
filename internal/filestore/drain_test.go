@@ -9,13 +9,14 @@ import (
 )
 
 func TestDrainOnlyCurrentTransfers(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	old, upload, download, newID := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)
 	must(t, s.RegisterUpload("u", old, "old"))
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	must(t, s.RegisterUpload("u", old, "old"))
 	must(t, s.Save("u", "source", []byte("file")))
 	must(t, s.RegisterDownload("u", download, "source"))

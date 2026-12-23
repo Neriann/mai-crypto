@@ -3,7 +3,9 @@ package filestore
 import (
 	"bytes"
 	"coursework/internal/fileapi"
+	"coursework/internal/testpg"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -18,25 +20,29 @@ func must(t *testing.T, e error) {
 		t.Fatal(e)
 	}
 }
-func openTest(t *testing.T, dir string) *Store {
+func newTestDatabase(t *testing.T) DatabaseConfig {
+	return DefaultDatabaseConfig(testpg.New(t).URL)
+}
+func openTest(t *testing.T, dir string, cfg DatabaseConfig) *Store {
 	t.Helper()
-	s, e := Open(dir)
+	s, e := Open(t.Context(), dir, DefaultPublicationTimeout, cfg)
 	must(t, e)
 	t.Cleanup(func() { s.Close() })
 	return s
 }
 func TestFreshSchemaAndReopen(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	var version int
-	must(t, s.db.QueryRow("PRAGMA user_version").Scan(&version))
+	must(t, s.db.QueryRow("SELECT version FROM schema_version").Scan(&version))
 	if version != schemaVersion {
 		t.Fatalf("schema revision = %d", version)
 	}
 	var tables, indexes int
-	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables))
-	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_names','pending_expiry','current_refresh')").Scan(&indexes))
-	if tables != 6 || indexes != 3 {
+	must(t, s.db.QueryRow("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()").Scan(&tables))
+	must(t, s.db.QueryRow("SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('pending_names','pending_expiry','current_refresh')").Scan(&indexes))
+	if tables != 7 || indexes != 3 {
 		t.Fatalf("tables=%d indexes=%d", tables, indexes)
 	}
 	record := bytes.Repeat([]byte{7}, 48)
@@ -44,7 +50,7 @@ func TestFreshSchemaAndReopen(t *testing.T) {
 	key, e := os.ReadFile(dir + "/rotation.key")
 	must(t, e)
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	data, e := s.Account("alice")
 	must(t, e)
 	nextKey, e := os.ReadFile(dir + "/rotation.key")
@@ -55,11 +61,11 @@ func TestFreshSchemaAndReopen(t *testing.T) {
 	must(t, s.Close())
 	key[0] ^= 1
 	must(t, os.WriteFile(dir+"/rotation.key", key, 0600))
-	refuseStartup(t, dir, "rotation.key mismatch")
+	refuseStartup(t, dir, cfg, "rotation.key mismatch")
 }
-func refuseStartup(t *testing.T, dir, message string) {
+func refuseStartup(t *testing.T, dir string, cfg DatabaseConfig, message string) {
 	t.Helper()
-	s, e := Open(dir)
+	s, e := Open(t.Context(), dir, DefaultPublicationTimeout, cfg)
 	if e == nil {
 		s.Close()
 		t.Fatal("unexpected successful startup")
@@ -69,34 +75,41 @@ func refuseStartup(t *testing.T, dir, message string) {
 	}
 }
 func TestRefusesLegacyWithoutReset(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("alice", make([]byte, 48)))
-	_, e := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion+1))
+	_, e := s.db.Exec("UPDATE schema_version SET version=$1", schemaVersion+1)
 	must(t, e)
 	must(t, s.Close())
-	oldDB, e := os.ReadFile(dir + "/state.db")
-	must(t, e)
-	refuseStartup(t, dir, "fresh -data directory")
-	gotDB, e := os.ReadFile(dir + "/state.db")
-	must(t, e)
-	if !bytes.Equal(oldDB, gotDB) {
+	db := (testpg.Database{URL: cfg.URL}).Connect(t)
+	refuseStartup(t, dir, cfg, "unsupported database schema version")
+	var version int
+	var record []byte
+	must(t, db.QueryRow("SELECT version FROM schema_version").Scan(&version))
+	must(t, db.QueryRow("SELECT record FROM users WHERE login='alice'").Scan(&record))
+	if version != schemaVersion+1 || !bytes.Equal(record, make([]byte, 48)) {
 		t.Fatal("unsupported database changed")
 	}
 
 	dir = t.TempDir()
+	cfg = newTestDatabase(t)
+	db = (testpg.Database{URL: cfg.URL}).Connect(t)
 	must(t, os.Mkdir(dir+"/accounts", 0700))
 	must(t, os.WriteFile(dir+"/accounts/alice", make([]byte, 48), 0600))
-	refuseStartup(t, dir, "fresh -data directory")
-	if _, e = os.Stat(dir + "/state.db"); !os.IsNotExist(e) {
-		t.Fatalf("legacy layout initialized: %v", e)
+	refuseStartup(t, dir, cfg, "fresh -data directory")
+	var tables int
+	must(t, db.QueryRow("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()").Scan(&tables))
+	if tables != 0 {
+		t.Fatal("legacy layout initialized")
 	}
 	_, e = os.Stat(dir + "/accounts/alice")
 	must(t, e)
 }
 func TestRotationRestart(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	first, e := s.Issue("u", "")
 	must(t, e)
@@ -126,7 +139,9 @@ func TestRotationRestart(t *testing.T) {
 	snapshot := func() [4]int64 {
 		var v [4]int64
 		var ciphertext []byte
-		must(t, s.db.QueryRow("SELECT count(*),max(until_ns),expires,deadline,max(pair) FROM refresh_tokens JOIN sessions ON sid=id").Scan(&v[0], &v[1], &v[2], &v[3], &ciphertext))
+		must(t, s.db.QueryRow(`SELECT count(*),max(until_ns),max(expires),max(deadline),
+            (array_agg(pair) FILTER (WHERE pair IS NOT NULL))[1]
+            FROM refresh_tokens JOIN sessions ON sid=id`).Scan(&v[0], &v[1], &v[2], &v[3], &ciphertext))
 		if v[0] != 2 || len(ciphertext) == 0 || bytes.Contains(ciphertext, []byte(p.Token)) {
 			t.Fatal("invalid replay record")
 		}
@@ -134,7 +149,7 @@ func TestRotationRestart(t *testing.T) {
 	}
 	before := snapshot()
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	got, e := s.Issue("", first.Refresh)
 	must(t, e)
 	if got != p || snapshot() != before {
@@ -159,7 +174,7 @@ func TestRotationRestart(t *testing.T) {
 }
 func TestReplayRevokes(t *testing.T) {
 	for _, old := range []bool{false, true} {
-		s := openTest(t, t.TempDir())
+		s := openTest(t, t.TempDir(), newTestDatabase(t))
 		must(t, s.SaveAccount("u", make([]byte, 48)))
 		a, e := s.Issue("u", "")
 		must(t, e)
@@ -179,23 +194,25 @@ func TestReplayRevokes(t *testing.T) {
 		if _, e = s.Login(b.Token); e == nil {
 			t.Fatal("session survived replay")
 		}
-		var revoked, retained int
-		must(t, s.db.QueryRow("SELECT revoked,count(pair) FROM sessions JOIN refresh_tokens ON sid=id").Scan(&revoked, &retained))
-		if revoked != 1 || retained != 0 {
+		var revoked bool
+		var retained int
+		must(t, s.db.QueryRow("SELECT revoked,count(pair) FROM sessions JOIN refresh_tokens ON sid=id GROUP BY revoked").Scan(&revoked, &retained))
+		if !revoked || retained != 0 {
 			t.Fatal(revoked, retained)
 		}
 	}
 }
 func TestPublicationRecovery(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	must(t, os.Mkdir(dir+"/files/u", 0700))
 	data := []byte("body")
 	sum := fmt.Sprintf("%x", sha256.Sum256(data))
 	for i, name := range []string{"linked", "foreign", "partial", "absent"} {
 		id := fmt.Sprintf("%032x", i)
-		_, e := s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES('u',?,?,?,'pending',?,?)", id, name, sum, s.now().UnixNano(), s.now().UnixNano())
+		_, e := s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES('u',$1,$2,$3,'pending',$4,$5)", id, name, sum, s.now().UnixNano(), s.now().UnixNano())
 		must(t, e)
 		stage := dir + "/" + witness("u", id)
 		final := dir + "/files/u/" + name
@@ -211,7 +228,7 @@ func TestPublicationRecovery(t *testing.T) {
 		}
 	}
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	list, e := s.Operations("u")
 	must(t, e)
 	if len(list) != 4 {
@@ -233,8 +250,9 @@ func TestPublicationRecovery(t *testing.T) {
 	}
 }
 func TestParallelPublishAndCancel(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	id := strings.Repeat("a", 32)
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("body")))
@@ -295,7 +313,7 @@ func TestParallelPublishAndCancel(t *testing.T) {
 }
 
 func TestIntentBinding(t *testing.T) {
-	s := openTest(t, t.TempDir())
+	s := openTest(t, t.TempDir(), newTestDatabase(t))
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	id := strings.Repeat("c", 32)
 	for range 2 {
@@ -305,7 +323,7 @@ func TestIntentBinding(t *testing.T) {
 		t.Fatal(e)
 	}
 	var n int
-	must(t, s.db.QueryRow("SELECT count(*) FROM operations WHERE id=? AND status='pending' AND digest=''", id).Scan(&n))
+	must(t, s.db.QueryRow("SELECT count(*) FROM operations WHERE id=$1 AND status='pending' AND digest=''", id).Scan(&n))
 	if n != 1 {
 		t.Fatal(n)
 	}
@@ -341,20 +359,21 @@ func TestIntentBinding(t *testing.T) {
 }
 
 func TestRefusesOldSchemaWithMatchingVersion(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	store := openTest(t, dir)
+	store := openTest(t, dir, cfg)
 	must(t, store.SaveAccount("alice", make([]byte, 48)))
 	_, err := store.db.Exec("DROP TABLE key_exchanges")
 	must(t, err)
 	must(t, store.Close())
-	before, err := os.ReadFile(dir + "/state.db")
-	must(t, err)
+	refuseStartup(t, dir, cfg, "unsupported database layout")
 
-	refuseStartup(t, dir, "unsupported database layout")
-
-	after, err := os.ReadFile(dir + "/state.db")
-	must(t, err)
-	if !bytes.Equal(before, after) {
+	db := (testpg.Database{URL: cfg.URL}).Connect(t)
+	var record []byte
+	var missing sql.NullString
+	must(t, db.QueryRow("SELECT record FROM users WHERE login='alice'").Scan(&record))
+	must(t, db.QueryRow("SELECT to_regclass('key_exchanges')::text").Scan(&missing))
+	if !bytes.Equal(record, make([]byte, 48)) || missing.Valid {
 		t.Fatal("unsupported database changed")
 	}
 }

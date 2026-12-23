@@ -4,7 +4,7 @@ import (
 	"context"
 	"coursework/internal/fileapi"
 	"coursework/internal/fileserver"
-	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -103,7 +103,7 @@ func TestShutdown(t *testing.T) {
 // During local encryption there is no open request between registration
 // and the second HEAD. Both HEAD and PUT must work on fresh connections.
 func TestShutdownBetweenUploadRequests(t *testing.T) {
-	store, err := filestore.Open(t.TempDir())
+	store, err := teststore.New(t).Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ func (s *Server) credentials(w http.ResponseWriter, r *http.Request, register bo
 		return
 	}
 	if register {
-		if err := s.auth.Register(input.Login, input.Password); err != nil {
+		if err := s.auth.Register(r.Context(), input.Login, input.Password); err != nil {
 			storeError(w, err)
 			return
 		}
@@ -98,8 +98,8 @@ func (s *Server) logLoginLimit(w http.ResponseWriter, r *http.Request, message, 
 	slog.WarnContext(r.Context(), message, append(attrs, extra...)...)
 }
 
-func (s *Server) issue(w http.ResponseWriter, refresh string) {
-	pair, err := s.auth.Refresh(refresh)
+func (s *Server) issue(w http.ResponseWriter, r *http.Request) {
+	pair, err := s.auth.Refresh(r.Context(), bearer(r))
 	s.sessionResponse(w, pair, err)
 }
 
@@ -123,12 +123,8 @@ func bearer(r *http.Request) string {
 	}
 	return token
 }
-func (s *Server) login(r *http.Request) (string, bool) {
-	user, err := s.auth.Login(bearer(r))
-	return user, err == nil
-}
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if err := s.auth.Logout(bearer(r)); err != nil {
+	if err := s.auth.Logout(r.Context(), bearer(r)); err != nil {
 		if errors.Is(err, domain.ErrUnauthorized) {
 			fail(w, http.StatusUnauthorized, "invalid session")
 		} else {

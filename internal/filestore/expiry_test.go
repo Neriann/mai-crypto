@@ -15,7 +15,7 @@ func clockStore(t *testing.T) (*Store, func(time.Duration)) {
 
 func clockStoreWithTimeout(t *testing.T, timeout time.Duration) (*Store, func(time.Duration)) {
 	t.Helper()
-	s, err := OpenWithPublicationTimeout(t.TempDir(), timeout)
+	s, err := Open(t.Context(), t.TempDir(), timeout, newTestDatabase(t))
 	must(t, err)
 	t.Cleanup(func() { must(t, s.Close()) })
 	must(t, s.SaveAccount("u", make([]byte, 48)))
@@ -28,7 +28,7 @@ func clockStoreWithTimeout(t *testing.T, timeout time.Duration) (*Store, func(ti
 func expectState(t *testing.T, s *Store, id, status string) {
 	t.Helper()
 	var got string
-	must(t, s.db.QueryRow("SELECT status FROM operations WHERE id=?", id).Scan(&got))
+	must(t, s.db.QueryRow("SELECT status FROM operations WHERE id=$1", id).Scan(&got))
 	if got != status {
 		t.Fatalf("%s got %s want %s", id, got, status)
 	}
@@ -122,25 +122,26 @@ func TestExpiryDuringTransfers(t *testing.T) {
 	expectState(t, s, c, "completed")
 }
 func TestExpiryRestart(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	id := strings.Repeat("a", 32)
 	must(t, s.RegisterUpload("u", id, "file"))
 	var beforeCreated, beforeUpdated int64
 	must(t, s.db.QueryRow("SELECT created_at,updated_at FROM operations").Scan(&beforeCreated, &beforeUpdated))
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	var created, updated int64
 	must(t, s.db.QueryRow("SELECT created_at,updated_at FROM operations").Scan(&created, &updated))
 	if created != beforeCreated || updated != beforeUpdated {
 		t.Fatal(created, updated)
 	}
 	expectState(t, s, id, "pending")
-	_, e := s.db.Exec("UPDATE operations SET updated_at=?", time.Now().Add(-25*time.Hour).UnixNano())
+	_, e := s.db.Exec("UPDATE operations SET updated_at=$1", time.Now().Add(-25*time.Hour).UnixNano())
 	must(t, e)
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	expectState(t, s, id, "expired")
 }
 

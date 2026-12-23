@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 
 	"errors"
 	"net/http"
@@ -19,12 +18,13 @@ import (
 	"coursework/internal/filecrypt"
 	"coursework/internal/filestore"
 	"coursework/internal/server/service"
+	"coursework/internal/teststore"
 )
 
 func setup(t *testing.T) (*fileclient.Client, *httptest.Server, *filestore.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
-	store, err := filestore.Open(dir)
+	store, err := teststore.New(t).Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +240,9 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 }
 
 func TestFreshLoginAndRefresh(t *testing.T) {
+	database := teststore.New(t)
 	dir := t.TempDir()
-	store, err := filestore.Open(dir)
+	store, err := database.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,11 +254,7 @@ func TestFreshLoginAndRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := login(t, client, "fresh")
-	db, err := sql.Open("sqlite3", dir+"/state.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := database.Connect(t)
 	if _, err = db.Exec("UPDATE sessions SET expires=0"); err != nil {
 		t.Fatal(err)
 	}
@@ -271,8 +268,9 @@ func TestFreshLoginAndRefresh(t *testing.T) {
 	if err = client.Logout(t.Context(), token); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.QueryRow("SELECT revoked FROM sessions").Scan(&count); err != nil || count != 1 {
-		t.Fatal(count, err)
+	var revoked bool
+	if err = db.QueryRow("SELECT revoked FROM sessions").Scan(&revoked); err != nil || !revoked {
+		t.Fatal(revoked, err)
 	}
 }
 

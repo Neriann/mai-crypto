@@ -2,6 +2,7 @@ package filestore
 
 import (
 	"bytes"
+	"context"
 	"coursework/internal/domain"
 	"coursework/internal/validation"
 	"crypto/cipher"
@@ -37,9 +38,13 @@ type Store struct {
 	publicationTimeout time.Duration
 	closed             atomic.Bool
 	draining           bool // guarded by mu
-	startupRowID       int64
+	startupSequence    int64
 	root               *os.Root
 	db                 *sql.DB
+	databaseLock       *sql.Conn
+	databaseLost       chan struct{}
+	stopDatabaseWatch  context.CancelFunc
+	lockPool           *sql.DB
 	lock               *os.File
 	box                cipher.AEAD
 	mu                 sync.Mutex
@@ -52,11 +57,7 @@ type Store struct {
 
 const DefaultPublicationTimeout = 24 * time.Hour
 
-func Open(directory string) (*Store, error) {
-	return OpenWithPublicationTimeout(directory, DefaultPublicationTimeout)
-}
-
-func OpenWithPublicationTimeout(directory string, timeout time.Duration) (*Store, error) {
+func Open(ctx context.Context, directory string, timeout time.Duration, cfg DatabaseConfig) (*Store, error) {
 	if timeout <= 0 {
 		return nil, errors.New("publication timeout must be positive")
 	}
@@ -67,8 +68,8 @@ func OpenWithPublicationTimeout(directory string, timeout time.Duration) (*Store
 	if err != nil {
 		return nil, &startupError{stage: "open storage directory", cause: err}
 	}
-	s := &Store{root: root, publicationTimeout: timeout, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
-	if err := s.init(directory); err != nil {
+	s := &Store{root: root, publicationTimeout: timeout, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{}), databaseLost: make(chan struct{})}
+	if err := s.init(ctx, cfg); err != nil {
 		s.Close()
 		return nil, err
 	}

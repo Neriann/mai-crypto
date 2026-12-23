@@ -10,8 +10,9 @@ import (
 )
 
 func TestConcurrentCreate(t *testing.T) {
+	cfg := newTestDatabase(t)
 	root := t.TempDir()
-	store, err := Open(root)
+	store, err := Open(t.Context(), root, DefaultPublicationTimeout, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestConcurrentCreate(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(root)
+	reopened, err := Open(t.Context(), root, DefaultPublicationTimeout, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestConcurrentCreate(t *testing.T) {
 }
 
 func TestRejectUnsafeNames(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := Open(t.Context(), t.TempDir(), DefaultPublicationTimeout, newTestDatabase(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +103,7 @@ func TestRejectUnsafeNames(t *testing.T) {
 }
 
 func TestSaveReaderConflictBeforeAndDuringCopy(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := Open(t.Context(), t.TempDir(), DefaultPublicationTimeout, newTestDatabase(t))
 	if err != nil {
 		t.Fatal(err)
 	}

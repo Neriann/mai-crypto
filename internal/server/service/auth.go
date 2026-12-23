@@ -15,11 +15,11 @@ import (
 )
 
 type authData interface {
-	SaveAccount(string, []byte) error
-	Account(string) ([]byte, error)
-	Issue(string, string) (fileapi.Session, error)
-	Login(string) (string, error)
-	Logout(string) error
+	SaveAccountContext(context.Context, string, []byte) error
+	AccountContext(context.Context, string) ([]byte, error)
+	IssueContext(context.Context, string, string) (fileapi.Session, error)
+	LoginContext(context.Context, string) (string, error)
+	LogoutContext(context.Context, string) error
 }
 
 type Auth struct{ store authData }
@@ -41,19 +41,19 @@ func passwordHash(password string, salt []byte) []byte {
 	return hash
 }
 
-func (a Auth) Register(login, password string) error {
+func (a Auth) Register(ctx context.Context, login, password string) error {
 	record := make([]byte, accountRecordSize)
 	salt := record[:PasswordSaltSize]
 	rand.Read(salt)
 	copy(record[PasswordSaltSize:passwordRecordSize], passwordHash(password, salt))
-	return a.store.SaveAccount(login, record)
+	return a.store.SaveAccountContext(ctx, login, record)
 }
 
 func (a Auth) Authenticate(ctx context.Context, login, password string) (fileapi.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return fileapi.Session{}, err
 	}
-	record, err := a.store.Account(login)
+	record, err := a.store.AccountContext(ctx, login)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		record = make([]byte, passwordRecordSize)
@@ -72,20 +72,22 @@ func (a Auth) Authenticate(ctx context.Context, login, password string) (fileapi
 	if err := ctx.Err(); err != nil {
 		return fileapi.Session{}, err
 	}
-	return a.store.Issue(login, "")
+	return a.store.IssueContext(ctx, login, "")
 }
 
-func (a Auth) Refresh(refresh string) (fileapi.Session, error) {
-	pair, err := a.store.Issue("", refresh)
+func (a Auth) Refresh(ctx context.Context, refresh string) (fileapi.Session, error) {
+	pair, err := a.store.IssueContext(ctx, "", refresh)
 	return pair, sessionError(err)
 }
 
-func (a Auth) Login(access string) (string, error) {
-	login, err := a.store.Login(access)
+func (a Auth) Login(ctx context.Context, access string) (string, error) {
+	login, err := a.store.LoginContext(ctx, access)
 	return login, sessionError(err)
 }
 
-func (a Auth) Logout(access string) error { return sessionError(a.store.Logout(access)) }
+func (a Auth) Logout(ctx context.Context, access string) error {
+	return sessionError(a.store.LogoutContext(ctx, access))
+}
 
 func sessionError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, domain.ErrUnauthorized) {

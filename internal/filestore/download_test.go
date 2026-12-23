@@ -7,13 +7,14 @@ import (
 )
 
 func TestDownloadClaimRestart(t *testing.T) {
+	cfg := newTestDatabase(t)
 	dir := t.TempDir()
-	s := openTest(t, dir)
+	s := openTest(t, dir, cfg)
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	old, id, ticket, sum := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 64)
 	must(t, s.RegisterUpload("u", old, "file"))
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	o, e := s.Operation("u", old, false)
 	must(t, e)
 	if o.Type != "upload" || o.Name != "file" || o.Status != "pending" {
@@ -32,7 +33,7 @@ func TestDownloadClaimRestart(t *testing.T) {
 	_, e = s.PublishDownload("u", id, "prepare", ticket, sum)
 	must(t, e)
 	must(t, s.Close())
-	s = openTest(t, dir)
+	s = openTest(t, dir, cfg)
 	if _, e = s.Operation("u", id, true); !errors.Is(e, ErrConflict) {
 		t.Fatal(e)
 	}

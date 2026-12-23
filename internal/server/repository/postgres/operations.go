@@ -1,6 +1,7 @@
-package sqlite
+package postgres
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 
@@ -14,43 +15,47 @@ type Operations struct {
 }
 
 func (r Operations) Lookup(user, id string) (fileapi.Operation, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), QueryTimeout)
+	defer cancel()
 	o := fileapi.Operation{ID: id}
 	var claim string
-	err := r.DB.QueryRow(`SELECT kind,name,digest,status,size,created_at,updated_at,claim
-		FROM operations WHERE login=? AND id=?`, user, id).
+	err := r.DB.QueryRowContext(ctx, `SELECT kind,name,digest,status,size,created_at,updated_at,claim
+		FROM operations WHERE login=$1 AND id=$2`, user, id).
 		Scan(&o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt, &claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = domain.ErrNotFound
 	}
-	return o, claim, err
+	return o, claim, classify(err)
 }
 
 func (r Operations) List(user string) ([]fileapi.Operation, error) {
-	return r.list(`WHERE login=? ORDER BY rowid DESC`, user)
+	return r.list(`WHERE login=$1 ORDER BY seq DESC`, user)
 }
 
 func (r Operations) PendingUploads(user, name string) ([]fileapi.Operation, error) {
-	const pending = `WHERE login=? AND status='pending' AND kind='upload'`
+	const pending = `WHERE login=$1 AND status='pending' AND kind='upload'`
 	if name != "" {
-		return r.list(pending+` AND name=? ORDER BY rowid DESC`, user, name)
+		return r.list(pending+` AND name=$2 ORDER BY seq DESC`, user, name)
 	}
-	return r.list(pending+` ORDER BY rowid DESC`, user)
+	return r.list(pending+` ORDER BY seq DESC`, user)
 }
 
 func (r Operations) list(filter string, args ...any) ([]fileapi.Operation, error) {
-	rows, err := r.DB.Query(`SELECT id,kind,name,digest,status,size,created_at,updated_at
+	ctx, cancel := context.WithTimeout(context.Background(), QueryTimeout)
+	defer cancel()
+	rows, err := r.DB.QueryContext(ctx, `SELECT id,kind,name,digest,status,size,created_at,updated_at
 		FROM operations `+filter, args...)
 	if err != nil {
-		return nil, err
+		return nil, classify(err)
 	}
 	defer rows.Close()
 	list := []fileapi.Operation{}
 	for rows.Next() {
 		var o fileapi.Operation
 		if err := rows.Scan(&o.ID, &o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt); err != nil {
-			return nil, err
+			return nil, classify(err)
 		}
 		list = append(list, o)
 	}
-	return list, rows.Err()
+	return list, classify(rows.Err())
 }

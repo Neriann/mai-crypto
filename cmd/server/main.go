@@ -25,6 +25,11 @@ func main() {
 	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "maximum wait for pending transfers and active HTTP requests on shutdown")
 	publicationTimeout := flag.Duration("publication-timeout", filestore.DefaultPublicationTimeout, "time to wait for download publication confirmation")
 	logLevel := flag.String("log-level", "INFO", "minimum server log level: DEBUG, INFO, WARN or ERROR")
+	database := filestore.DefaultDatabaseConfig(os.Getenv("DATABASE_URL"))
+	flag.IntVar(&database.MaxOpenConns, "db-max-open", database.MaxOpenConns, "maximum open query connections")
+	flag.IntVar(&database.MaxIdleConns, "db-max-idle", database.MaxIdleConns, "maximum idle query connections")
+	flag.DurationVar(&database.ConnMaxLifetime, "db-conn-lifetime", database.ConnMaxLifetime, "maximum database connection lifetime")
+	flag.DurationVar(&database.ConnMaxIdleTime, "db-conn-idle-time", database.ConnMaxIdleTime, "maximum database connection idle time")
 	flag.Parse()
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
@@ -40,7 +45,7 @@ func main() {
 	if (*cert == "") != (*key == "") {
 		log.Fatal("provide both -tls-cert and -tls-key")
 	}
-	store, err := filestore.OpenWithPublicationTimeout(*directory, *publicationTimeout)
+	store, err := filestore.Open(context.Background(), *directory, *publicationTimeout, database)
 	if err != nil {
 		slog.Error("server startup failed", filestore.LogErrorAttrs(err)...)
 		os.Exit(1)
@@ -61,7 +66,17 @@ func main() {
 			served <- server.ListenAndServe()
 		}
 	}()
+	watchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-store.DatabaseOwnershipLost():
+			slog.Error("PostgreSQL ownership session lost")
+			server.Close()
+		case <-watchDone:
+		}
+	}()
 	err = waitForShutdown(server, store.Drain, served, signals, *timeout)
+	close(watchDone)
 	signal.Stop(signals)
 	if err = errors.Join(err, store.Close()); err != nil {
 		slog.Error("server stopped with an error", filestore.LogErrorAttrs(err)...)

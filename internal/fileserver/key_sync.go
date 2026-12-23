@@ -1,6 +1,7 @@
 package fileserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	"coursework/internal/domain"
 	"coursework/internal/fileapi"
+	"coursework/internal/filestore"
 	"coursework/internal/server/service"
 	"coursework/internal/validation"
 )
@@ -47,11 +49,15 @@ func (h KeySyncHandler) handle(action string) http.HandlerFunc {
 		}
 		var result any
 		if err == nil {
-			result, err = h.Service.Handle(bearer(r), action, id, msg)
+			result, err = h.Service.Handle(r.Context(), bearer(r), action, id, msg)
 		}
 		if err != nil {
 			status, message := http.StatusInternalServerError, "key exchange failed"
 			switch {
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+				errors.Is(err, domain.ErrDatabaseUnavailable), errors.Is(err, domain.ErrTransactionRetry):
+				storeError(w, err)
+				return
 			case errors.Is(err, service.ErrKeyMessage):
 				status, message = http.StatusBadRequest, "invalid key exchange message"
 			case errors.Is(err, domain.ErrUnauthorized):
@@ -65,7 +71,11 @@ func (h KeySyncHandler) handle(action string) http.HandlerFunc {
 			if !validation.ValidID(id) {
 				id = ""
 			}
-			slog.WarnContext(r.Context(), message, "action", action, "exchange_id", id, "status", status)
+			attrs := []any{"action", action, "exchange_id", id, "status", status}
+			if status == http.StatusInternalServerError {
+				attrs = append(attrs, filestore.LogErrorAttrs(err)...)
+			}
+			slog.WarnContext(r.Context(), message, attrs...)
 			fail(w, status, message)
 			return
 		}
@@ -89,7 +99,7 @@ func (h KeySyncHandler) initAccountKey(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "invalid account key initialization request")
 		return
 	}
-	switch err := h.Service.InitAccountKey(bearer(r), input.ID); {
+	switch err := h.Service.InitAccountKey(r.Context(), bearer(r), input.ID); {
 	case err == nil:
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, domain.ErrUnauthorized):
@@ -102,7 +112,6 @@ func (h KeySyncHandler) initAccountKey(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, service.ErrLegacyAccountKey):
 		fail(w, http.StatusPreconditionFailed, "состояние ключа прежней учётной записи неизвестно. Выполните key-sync с клиента, где есть ключ")
 	default:
-		slog.ErrorContext(r.Context(), "account key initialization failed")
-		fail(w, http.StatusInternalServerError, "account key initialization failed")
+		storeError(w, err)
 	}
 }

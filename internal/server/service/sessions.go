@@ -1,9 +1,10 @@
 package service
 
 import (
+	"context"
 	"coursework/internal/domain"
 	"coursework/internal/fileapi"
-	"coursework/internal/server/repository/sqlite"
+	"coursework/internal/server/repository"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,18 +16,25 @@ import (
 const grace = 8 * time.Second
 
 type Sessions struct {
-	Repository sqlite.Sessions
+	Repository repository.Sessions
 	ReplayBox  cipher.AEAD
 }
 
 func randomToken() string        { b := make([]byte, 32); rand.Read(b); return hex.EncodeToString(b) }
 func digest(token string) []byte { h := sha256.Sum256([]byte(token)); return h[:] }
-func (s Sessions) Login(access string) (string, error) {
-	return s.Repository.Login(digest(access), time.Now().UnixNano())
+func (s Sessions) Login(ctx context.Context, access string) (string, error) {
+	return s.Repository.Login(ctx, digest(access), time.Now().UnixNano())
 }
 
-func (s Sessions) Logout(access string) error {
-	tx, e := s.Repository.Begin()
+func (s Sessions) Logout(ctx context.Context, access string) error {
+	_, err := retryTransaction(ctx, func() (struct{}, error) {
+		return struct{}{}, s.logout(ctx, access)
+	})
+	return err
+}
+
+func (s Sessions) logout(ctx context.Context, access string) error {
+	tx, e := s.Repository.Begin(ctx)
 	if e != nil {
 		return e
 	}
@@ -40,8 +48,14 @@ func (s Sessions) Logout(access string) error {
 	}
 	return tx.Commit()
 }
-func (s Sessions) Issue(user, refresh string) (pair fileapi.Session, err error) {
-	tx, e := s.Repository.Begin()
+func (s Sessions) Issue(ctx context.Context, user, refresh string) (fileapi.Session, error) {
+	return retryTransaction(ctx, func() (fileapi.Session, error) {
+		return s.issue(ctx, user, refresh)
+	})
+}
+
+func (s Sessions) issue(ctx context.Context, user, refresh string) (pair fileapi.Session, err error) {
+	tx, e := s.Repository.Begin(ctx)
 	if e != nil {
 		return pair, e
 	}
@@ -55,6 +69,7 @@ func (s Sessions) Issue(user, refresh string) (pair fileapi.Session, err error) 
 		if e != nil {
 			return pair, e
 		}
+		now = time.Now()
 		sid, generation, deadline = record.SessionID, record.Generation, record.Deadline
 		if record.Revoked || deadline <= now.UnixNano() {
 			return pair, domain.ErrUnauthorized

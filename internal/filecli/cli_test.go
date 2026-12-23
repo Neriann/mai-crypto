@@ -17,12 +17,12 @@ import (
 
 	"coursework/internal/fileclient"
 	"coursework/internal/fileserver"
-	"coursework/internal/filestore"
+	"coursework/internal/teststore"
 )
 
 func TestConsole(t *testing.T) {
 	dir := t.TempDir()
-	store, err := filestore.Open(filepath.Join(dir, "storage"))
+	store, err := teststore.New(t).Open(filepath.Join(dir, "storage"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestLogoutWait(t *testing.T) {
 }
 
 func TestPublicationUnknownWarnings(t *testing.T) {
-	store, err := filestore.OpenWithPublicationTimeout(t.TempDir(), time.Nanosecond)
+	store, err := teststore.New(t).OpenWithPublicationTimeout(t.TempDir(), time.Nanosecond)
 	if err != nil {
 		t.Fatal(err)
 	}

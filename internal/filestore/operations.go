@@ -3,7 +3,7 @@ package filestore
 import (
 	"context"
 	"coursework/internal/fileapi"
-	"coursework/internal/server/repository/sqlite"
+	"coursework/internal/server/repository/postgres"
 	"coursework/internal/server/storage"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,7 +19,7 @@ import (
 
 var validDigest = regexp.MustCompile("^[0-9a-f]{64}$").MatchString
 
-func (s *Store) journal() sqlite.Operations { return sqlite.Operations{DB: s.db} }
+func (s *Store) journal() postgres.Operations { return postgres.Operations{DB: s.db} }
 
 func (s *Store) lookup(user, id string) (fileapi.Operation, error) {
 	o, claim, err := s.journal().Lookup(user, id)
@@ -59,7 +59,7 @@ func (s *Store) complete(user string, o fileapi.Operation, n int64) error {
 	return s.root.Remove(witness(user, o.ID))
 }
 
-// Keep the durable staging link until SQLite has committed. Equal bytes
+// Keep the durable staging link until PostgreSQL has committed. Equal bytes
 // alone cannot identify the publisher when two operations target one name.
 func (s *Store) reconcile(user string, o fileapi.Operation) error {
 	temp := witness(user, o.ID)
@@ -213,7 +213,7 @@ func (s *Store) Drain(ctx context.Context) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		pending, err := s.journal().PendingSince(ctx, s.startupRowID)
+		pending, err := s.journal().PendingSince(ctx, s.startupSequence)
 		if err != nil || !pending {
 			return err
 		}
