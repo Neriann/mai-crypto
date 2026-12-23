@@ -12,8 +12,10 @@ import (
 )
 
 func newID() string { b := make([]byte, 16); rand.Read(b); return hex.EncodeToString(b) }
-func initState() (string, error) {
-	dir := os.Getenv("MAI_STATE")
+func initState(dir string) (string, error) {
+	if dir == "" {
+		dir = os.Getenv("MAI_STATE")
+	}
 	if dir == "" {
 		base, e := os.UserConfigDir()
 		if e != nil {

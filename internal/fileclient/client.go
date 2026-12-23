@@ -38,13 +38,17 @@ func (e *ResponseError) Error() string {
 }
 
 func New(address string) (*Client, error) {
+	return NewWithState(address, "")
+}
+
+func NewWithState(address, directory string) (*Client, error) {
 	base, err := url.Parse(address)
 	if err != nil || base == nil || (base.Scheme != "http" && base.Scheme != "https") ||
 		base.Hostname() == "" || (base.Path != "" && base.Path != "/") || base.User != nil ||
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return nil, errors.New("server address must be an HTTP(S) origin")
 	}
-	state, err := initState()
+	state, err := initState(directory)
 	if err != nil {
 		return nil, err
 	}
