@@ -24,6 +24,7 @@ type downloadPlan struct {
 	fileapi.Operation
 	Destination string
 	Algorithm   string
+	Account     bool
 }
 type receipt struct {
 	fileapi.Publication
@@ -33,6 +34,17 @@ type receipt struct {
 }
 
 func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string, key []byte, destination string) error {
+	return c.downloadFile(ctx, token, name, algorithm, key, destination, false)
+}
+
+func (c *Client) DownloadAccountFile(ctx context.Context, token, name, destination string) error {
+	if err := c.AccountKeyStatus(token); err != nil {
+		return err
+	}
+	return c.downloadFile(ctx, token, name, "", nil, destination, true)
+}
+
+func (c *Client) downloadFile(ctx context.Context, token, name, algorithm string, key []byte, destination string, account bool) error {
 	if _, e := fileRoute(name); e != nil {
 		return e
 	}
@@ -50,25 +62,30 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 	if e = syncDirectory(c.state); e != nil {
 		return e
 	}
-	plan := downloadPlan{Operation: fileapi.Operation{ID: newID(), Name: name, Type: fileapi.Download, Status: fileapi.Pending}, Destination: dest, Algorithm: algorithm}
+	plan := downloadPlan{Operation: fileapi.Operation{ID: newID(), Name: name, Type: fileapi.Download, Status: fileapi.Pending}, Destination: dest, Algorithm: algorithm, Account: account}
 	if e = saveRecord(filepath.Join(dir, plan.ID), plan); e != nil {
 		return e
 	}
 	return c.runDownload(ctx, token, plan, key, false)
 }
 
-// DownloadAlgorithm lets the two consoles ask for a fresh key on resume.
+// DownloadAlgorithm returns the algorithm recorded for a manual-key download.
 func (c *Client) DownloadAlgorithm(token, id string) string {
+	p, _ := c.localDownloadPlan(token, id)
+	return p.Algorithm
+}
+
+func (c *Client) localDownloadPlan(token, id string) (downloadPlan, bool) {
 	if !validation.ValidID(id) {
-		return ""
+		return downloadPlan{}, false
 	}
 	path := filepath.Join(c.folder(token), id)
 	var p downloadPlan
 	b, e := os.ReadFile(path)
 	if e != nil || json.Unmarshal(b, &p) != nil || p.Type != fileapi.Download || p.ID != id {
-		return ""
+		return downloadPlan{}, false
 	}
-	return p.Algorithm
+	return p, true
 }
 func lockPlan(path string) (*os.File, error) {
 	f, e := os.Open(path)
@@ -136,8 +153,8 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 				return nil
 			}
 		}
-		if len(key) == 0 {
-			return errors.New("повторите resume с ключом для скачивания")
+		if len(key) == 0 && !p.Account {
+			return filecrypt.ErrManualKey
 		}
 	}
 	if e = checkDestination(p.Destination); e != nil {
@@ -201,7 +218,17 @@ func (c *Client) receive(ctx context.Context, token string, p downloadPlan, key 
 	wire, plain := sha256.New(), sha256.New()
 	phase := startPhase(ctx, Receive, resp.ContentLength)
 	src := &countedReader{io.TeeReader(resp.Body, wire), phase}
-	e = filecrypt.Receive(p.Algorithm, key, contextReader{ctx, src}, contextWriter{ctx, io.MultiWriter(out, plain)})
+	reader, writer := contextReader{ctx, src}, contextWriter{ctx, io.MultiWriter(out, plain)}
+	if p.Account {
+		key, e = c.accountKey(token)
+		if e != nil {
+			return r, 0, e
+		}
+		defer clear(key)
+		e = filecrypt.ReceiveAccount(key, reader, writer)
+	} else {
+		e = filecrypt.Receive(p.Algorithm, key, reader, writer)
+	}
 	if e != nil {
 		return r, 0, e
 	}

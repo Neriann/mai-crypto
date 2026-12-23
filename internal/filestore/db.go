@@ -24,7 +24,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-const schemaVersion = 4
+const schemaVersion = 1
 
 //go:embed init.sql
 var schema string
@@ -152,7 +152,7 @@ func (s *Store) init(dir string) (err error) {
 	return nil
 }
 func (s *Store) purge() error {
-	return s.sessions().Purge(time.Now().UnixNano())
+	return errors.Join(s.sessions().Purge(time.Now().UnixNano()), s.KeySync().Expire())
 }
 func (s *Store) initSchema() error {
 	tx, err := s.db.Begin()
@@ -177,6 +177,15 @@ func (s *Store) initSchema() error {
 		}
 		if err = s.checkFreshLayout(); err != nil {
 			return err
+		}
+	} else {
+		// An older schema also used version 1, before key exchanges existed.
+		var hasKeyExchanges bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='key_exchanges')").Scan(&hasKeyExchanges); err != nil {
+			return err
+		}
+		if !hasKeyExchanges {
+			return errors.New("unsupported database layout; start the server with a fresh -data directory (existing data was not reset)")
 		}
 	}
 	key, err := s.root.ReadFile("rotation.key")

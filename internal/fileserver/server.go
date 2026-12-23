@@ -21,6 +21,7 @@ type Server struct {
 func New(store *filestore.Store) http.Handler {
 	s := &Server{store: store, auth: service.NewAuth(store)}
 	mux := http.NewServeMux()
+	(KeySyncHandler{Service: store.KeySync()}).routes(mux)
 	mux.HandleFunc("POST "+fileapi.Register, func(w http.ResponseWriter, r *http.Request) {
 		s.credentials(w, r, true)
 	})

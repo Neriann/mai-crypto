@@ -94,7 +94,7 @@ func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel b
 	if cancel {
 		method = "POST"
 		route += "/cancel"
-		if c.DownloadAlgorithm(token, id) != "" {
+		if _, ok := c.localDownloadPlan(token, id); ok {
 			route += "?type=download"
 		}
 	}

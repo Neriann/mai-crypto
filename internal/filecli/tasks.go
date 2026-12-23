@@ -3,7 +3,6 @@ package filecli
 import (
 	"cmp"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -66,7 +65,6 @@ type terminal struct {
 	wrapWidth, resultStart int
 	mono, paste            bool
 	form                   string
-	resumeAlgorithm        string
 	values                 []string
 	input                  []rune
 	cursor, index          int
@@ -105,7 +103,7 @@ func (u *terminal) start(command string, args []string) {
 		u.hint = "Уже запрошена отмена"
 		return
 	}
-	if command != "cancel" && len(u.jobs) >= MAX_THREADS {
+	if command != "cancel" && command != "key-cancel" && len(u.jobs) >= MAX_THREADS {
 		u.note(warning, "! Заняты четыре слота. Повторите после завершения задачи.")
 		return
 	}
@@ -192,10 +190,17 @@ func newestOperationsFirst(list []fileapi.Operation) {
 
 func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a []string) outcome {
 	r := outcome{job: t}
+	if _, ok := keyFields[t.command]; ok {
+		r.text, r.err = executeKey(ctx, c, token, t.command, a)
+		return r
+	}
 	switch t.command {
 	case "login":
 		r.user = a[0]
 		r.token, r.err = c.Login(ctx, a[0], a[1])
+		if r.err == nil && errors.Is(c.AccountKeyStatus(r.token), fileclient.ErrAccountKeyMissing) {
+			r.text = fileclient.ErrAccountKeyMissing.Error()
+		}
 	case "register":
 		r.err = c.Register(ctx, a[0], a[1])
 	case "logout":
@@ -209,29 +214,13 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 	case "delete":
 		r.err = c.Delete(ctx, token, a[0])
 	case "resume":
-		if len(a) == 2 {
-			key, e := hex.DecodeString(a[1])
-			if e != nil {
-				r.err = errors.New("неверный формат ключа")
-				break
-			}
-			r.err = c.Resume(ctx, token, a[0], key)
-		} else {
-			r.err = c.Resume(ctx, token, a[0])
-		}
+		r.err = c.Resume(ctx, token, a[0])
 	case "status", "cancel":
 		return operation(ctx, c, t, token, a[0], t.command == "cancel")
-	case "upload", "download":
-		key, e := hex.DecodeString(a[3])
-		if e != nil {
-			r.err = errors.New("неверный формат ключа")
-			break
-		}
-		if t.command == "upload" {
-			r.err = c.UploadFile(ctx, token, a[0], a[2], key, a[1])
-		} else {
-			r.err = c.DownloadFile(ctx, token, a[0], a[2], key, a[1])
-		}
+	case "upload":
+		r.err = c.UploadAccountFile(ctx, token, a[0], a[2], a[1])
+	case "download":
+		r.err = c.DownloadAccountFile(ctx, token, a[0], a[1])
 	case "list":
 		files, e := c.List(ctx, token)
 		r.err = e

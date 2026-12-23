@@ -10,17 +10,48 @@ import (
 // dst until success and discard it on ANY failure. No padding is examined
 // until the entire ciphertext has authenticated.
 func Receive(name string, key []byte, src io.Reader, dst io.Writer) error {
+	return receive(magic, name, key, src, dst)
+}
+
+func receive(version, name string, key []byte, src io.Reader, dst io.Writer) error {
+	var prefix [len(magic) + 1]byte
+	if _, err := io.ReadFull(src, prefix[:]); err != nil {
+		return err
+	}
+	if string(prefix[:len(magic)]) != version {
+		if version == accountMagic && string(prefix[:len(magic)]) == magic {
+			return ErrManualKey
+		}
+		return ErrEnvelope
+	}
+	if version == accountMagic {
+		switch prefix[len(magic)] {
+		case 1:
+			name = "macguffin"
+		case 2:
+			name = "magenta"
+		default:
+			return ErrEnvelope
+		}
+		var err error
+		key, err = accountFileKey(name, key)
+		if err != nil {
+			return err
+		}
+		defer clear(key)
+	}
 	block, id, err := algorithm(name, key)
 	if err != nil {
 		return err
 	}
-	size := block.BlockSize()
-	header := make([]byte, len(magic)+1+size)
-	if _, err = io.ReadFull(src, header); err != nil {
-		return err
-	}
-	if string(header[:len(magic)]) != magic || header[len(magic)] != id {
+	if prefix[len(magic)] != id {
 		return ErrEnvelope
+	}
+	size := block.BlockSize()
+	header := make([]byte, len(prefix)+size)
+	copy(header, prefix[:])
+	if _, err = io.ReadFull(src, header[len(prefix):]); err != nil {
+		return err
 	}
 	mac := streamMAC(id, key)
 	mac.Write(header)

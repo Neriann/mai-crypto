@@ -36,7 +36,7 @@ func TestFreshSchemaAndReopen(t *testing.T) {
 	var tables, indexes int
 	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables))
 	must(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_names','pending_expiry','current_refresh')").Scan(&indexes))
-	if tables != 5 || indexes != 3 {
+	if tables != 6 || indexes != 3 {
 		t.Fatalf("tables=%d indexes=%d", tables, indexes)
 	}
 	record := bytes.Repeat([]byte{7}, 48)
@@ -72,7 +72,7 @@ func TestRefusesLegacyWithoutReset(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir)
 	must(t, s.SaveAccount("alice", make([]byte, 48)))
-	_, e := s.db.Exec("PRAGMA user_version=3")
+	_, e := s.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", schemaVersion+1))
 	must(t, e)
 	must(t, s.Close())
 	oldDB, e := os.ReadFile(dir + "/state.db")
@@ -337,5 +337,24 @@ func TestIntentBinding(t *testing.T) {
 	must(t, e)
 	if e = s.RegisterUpload("u", id, "late"); !errors.Is(e, ErrConflict) {
 		t.Fatal(e)
+	}
+}
+
+func TestRefusesOldSchemaWithMatchingVersion(t *testing.T) {
+	dir := t.TempDir()
+	store := openTest(t, dir)
+	must(t, store.SaveAccount("alice", make([]byte, 48)))
+	_, err := store.db.Exec("DROP TABLE key_exchanges")
+	must(t, err)
+	must(t, store.Close())
+	before, err := os.ReadFile(dir + "/state.db")
+	must(t, err)
+
+	refuseStartup(t, dir, "unsupported database layout")
+
+	after, err := os.ReadFile(dir + "/state.db")
+	must(t, err)
+	if !bytes.Equal(before, after) {
+		t.Fatal("unsupported database changed")
 	}
 }

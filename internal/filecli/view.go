@@ -152,8 +152,6 @@ func (u *terminal) prompt() (string, string) {
 	switch u.field() {
 	case "Пароль":
 		tip = "8–256 байт · ввод скрыт"
-	case "Ключ hex":
-		tip = u.keyHint()
 	case "Алгоритм":
 		tip = "macguffin или magenta"
 	case "cancel / wait / Esc":
@@ -315,7 +313,7 @@ func (u *terminal) lines(w int) []message {
 func startCommands(w, rows int) []message {
 	var lines []message
 	line := ""
-	for _, cmd := range commands {
+	for _, cmd := range startupCommands {
 		if line != "" && len(line)+2+len(cmd) > w {
 			lines = append(lines, message{normal, line})
 			line = ""

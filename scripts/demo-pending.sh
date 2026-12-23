@@ -34,7 +34,6 @@ start_server() {
   return 1
 }
 start_server
-key=000102030405060708090a0b0c0d0e0f
 truncate -s 32M "$work/source"
 "$work/client" -server "$url" >"$work/upload.log" <<INPUT &
 register
@@ -45,11 +44,12 @@ login
 demo
 demo-password
 sync
+key-init
+sync
 upload
 sample.bin
 $work/source
 macguffin
-$key
 sync
 exit
 INPUT
@@ -68,8 +68,6 @@ sync
 download
 sample.bin
 $work/restored
-macguffin
-$key
 sync
 exit
 INPUT
@@ -113,7 +111,6 @@ operations
 sync
 resume
 $id
-$key
 sync
 operations
 sync
@@ -157,8 +154,6 @@ sync
 download
 sample.bin
 $work/restored
-macguffin
-$key
 sync
 exit
 INPUT

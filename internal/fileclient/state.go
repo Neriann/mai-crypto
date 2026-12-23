@@ -64,6 +64,12 @@ func cleanup(dir string) error {
 		return e
 	}
 	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".account-key-") && entry.Type().IsRegular() {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+			continue
+		}
 		id, ok := strings.CutPrefix(entry.Name(), "task-")
 		if !ok || !validation.ValidID(id) || !entry.Type().IsRegular() {
 			continue

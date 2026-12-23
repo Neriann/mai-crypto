@@ -75,15 +75,14 @@ func TestTerminalEditorAndSecrets(t *testing.T) {
 	}
 	press(u, tcell.KeyDown)
 	u.token = "test"
-	typeText(u, "download\nreport\n"+t.TempDir()+"/new\nunknown\nmagenta\nzzzz\n0123456789")
-	if !u.secret() || len(u.values) != 3 || u.hint == "" {
-		t.Fatal("field correction lost values")
+	typeText(u, "download\n../invalid\n")
+	if u.field() != "Имя на сервере" || u.hint == "" {
+		t.Fatal("invalid download name accepted")
 	}
-	u.draw(s, time.Now())
-	if strings.Contains(display(s), "0123456789") {
-		t.Fatal("key visible")
+	typeText(u, "report\n")
+	if u.secret() || u.steps() != 2 || u.field() != "Путь назначения" {
+		t.Fatal("download should ask for a name and a destination")
 	}
-	press(u, tcell.KeyCtrlU)
 	press(u, tcell.KeyEsc)
 	if u.form != "" || len(u.history) != 2 || strings.Contains(fmt.Sprint(u.log), "HideMe") {
 		t.Fatal("form retained")
@@ -162,6 +161,10 @@ func TestTerminalTransfers(t *testing.T) {
 			w.WriteHeader(201)
 			fmt.Fprintf(w, `{"operation_id":%q,"name":%q,"sha256":%q,"size":%d,"status":"completed"}`, r.Header.Get("Operation-ID"), strings.TrimPrefix(r.URL.Path, "/v1/files/"), r.Header.Get("Content-SHA256"), n)
 		case "POST":
+			if r.URL.Path == "/v1/login" {
+				io.WriteString(w, `{"token":"token"}`)
+				return
+			}
 			if r.URL.Path == "/v1/logout" || r.URL.Path == "/v1/operations" {
 				w.WriteHeader(204)
 				return
@@ -180,14 +183,16 @@ func TestTerminalTransfers(t *testing.T) {
 		}
 	}()
 	u, s := testTerminal(t, server.URL)
-	u.token = "token"
-	u.user = "alice"
+	typeText(u, "login\nalice\npassword12\n")
+	nextResult(t, u)
+	typeText(u, "key-init\n")
+	nextResult(t, u)
 	src := t.TempDir() + "/input"
 	if e := os.WriteFile(src, bytes.Repeat([]byte{1}, 2048), 0600); e != nil {
 		t.Fatal(e)
 	}
 	for i := range 4 {
-		typeText(u, fmt.Sprintf("upload\nf%d\n%s\nmagenta\n000102030405060708090a0b0c0d0e0f\n", i, src))
+		typeText(u, fmt.Sprintf("upload\nf%d\n%s\nmagenta\n", i, src))
 	}
 	for range 4 {
 		select {
@@ -210,7 +215,7 @@ func TestTerminalTransfers(t *testing.T) {
 	press(u, tcell.KeyCtrlU)
 	typeText(u, "logout\n")
 	press(u, tcell.KeyEsc)
-	typeText(u, "cancel\n#1\n")
+	typeText(u, fmt.Sprintf("cancel\n#%d\n", u.jobs[0].id))
 	nextResult(t, u)
 	if !strings.Contains(fmt.Sprint(u.log), "cancelled") || len(u.waits) != 1 {
 		t.Fatal(u.log)
@@ -258,7 +263,7 @@ func TestStartupCommands(t *testing.T) {
 		if !strings.Contains(header, "Secure File Storage") || !strings.Contains(header, "гость") || strings.Contains(header, "http") {
 			t.Fatal(header)
 		}
-		for _, cmd := range commands {
+		for _, cmd := range startupCommands {
 			if !strings.Contains(text, cmd) {
 				t.Fatalf("missing %s at %v:\n%s", cmd, size, text)
 			}
@@ -289,17 +294,15 @@ func TestEscapeAtEveryPrompt(t *testing.T) {
 	}
 }
 
-func TestOperationTagsAndResumeSecret(t *testing.T) {
+func TestOperationTagsAndResumeForm(t *testing.T) {
 	u, s := testTerminal(t, "https://example.test")
 	s.SetSize(80, 24)
 	u.note(success, "История\n[upload] A\n[download] B")
 	u.form = "resume"
-	u.resumeAlgorithm = "macguffin"
-	u.values = []string{strings.Repeat("b", 32)}
 	typeText(u, "0123456789abcdef")
 	u.draw(s, time.Now())
 	text := display(s)
-	if strings.Contains(text, "01234567") || !strings.Contains(text, "[download] B") || !strings.Contains(text, "[upload] A") {
+	if u.steps() != 1 || u.secret() || !strings.Contains(text, "[download] B") || !strings.Contains(text, "[upload] A") {
 		t.Fatal(text)
 	}
 	styles := map[tcell.Style]bool{}
@@ -318,7 +321,7 @@ func TestOperationTagsAndResumeSecret(t *testing.T) {
 		t.Fatal(styles)
 	}
 	press(u, tcell.KeyEsc)
-	if u.resumeAlgorithm != "" || len(u.input) != 0 {
+	if u.form != "" || len(u.input) != 0 {
 		t.Fatal("resume form retained")
 	}
 }
@@ -382,5 +385,35 @@ func TestLongResultsOpenAtNewestRow(t *testing.T) {
 		if got := display(s); !strings.Contains(got, "oldest") {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestKeyCommandsInTerminal(t *testing.T) {
+	u, s := testTerminal(t, "https://example.test")
+	u.token = "session"
+	typeText(u, "key-con")
+	press(u, tcell.KeyTab)
+	if string(u.input) != "key-confirm" {
+		t.Fatalf("unexpected completion %q", u.input)
+	}
+	typeText(u, "\ninvalid\n")
+	if u.field() != exchangeLabel || u.hint == "" {
+		t.Fatal("missing exchange ID validation")
+	}
+	typeText(u, strings.Repeat("a", 32)+"\n")
+	if u.field() != fingerprintLabel {
+		t.Fatal("missing peer fingerprint field")
+	}
+	press(u, tcell.KeyEsc)
+	typeText(u, "download\n")
+	if len(commandFields(u.form)) != 2 {
+		t.Fatal("account download prompted for a key or algorithm")
+	}
+	press(u, tcell.KeyEsc)
+	typeText(u, "help\n")
+	s.SetSize(100, 50)
+	u.draw(s, time.Now())
+	if text := display(s); !strings.Contains(text, "key-init") || !strings.Contains(text, "key-sync") || !strings.Contains(text, "key-confirm") {
+		t.Fatal("missing key exchange commands in help")
 	}
 }

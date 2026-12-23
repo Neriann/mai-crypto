@@ -47,4 +47,25 @@ CREATE INDEX pending_names ON operations(login, name)
 CREATE INDEX pending_expiry ON operations(updated_at)
     WHERE status = 'pending' AND claim = '';
 
-PRAGMA user_version = 4;
+CREATE TABLE key_exchanges (
+    id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL,
+    login TEXT NOT NULL REFERENCES users(login),
+    receiver INTEGER NOT NULL REFERENCES sessions(id),
+    sender INTEGER REFERENCES sessions(id),
+    receiver_public BLOB NOT NULL,
+    sender_public BLOB,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'transferred', 'completed', 'cancelled', 'expired')),
+    nonce BLOB,
+    payload BLOB,
+    payload_hash BLOB,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    UNIQUE (receiver, request_id)
+);
+
+CREATE INDEX key_exchange_pending ON key_exchanges(login, state, created_at);
+CREATE INDEX key_exchange_expiry ON key_exchanges(expires_at)
+    WHERE state IN ('pending', 'accepted', 'transferred');
+
+PRAGMA user_version = 1;

@@ -318,3 +318,20 @@ func TestPublicationUnknownFromOtherClient(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+func TestCancelAccountDownloadBeforeRegistration(t *testing.T) {
+	d := setupDownload(t)
+	id := newID()
+	dir := d.folder(d.token)
+	check(t, os.MkdirAll(dir, 0700))
+	plan := downloadPlan{
+		Operation:   fileapi.Operation{ID: id, Name: "report", Type: fileapi.Download, Status: fileapi.Pending},
+		Destination: d.dest, Account: true,
+	}
+	check(t, saveRecord(filepath.Join(dir, id), plan))
+	got, err := d.Operation(t.Context(), d.token, id, true)
+	check(t, err)
+	if got.Type != fileapi.Download || got.Status != fileapi.Cancelled {
+		t.Fatalf("wrong cancellation: %+v", got)
+	}
+}

@@ -3,7 +3,6 @@ package filecli
 import (
 	"bufio"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,8 +32,8 @@ var help = fmt.Sprintf(`
 
   ФАЙЛЫ · требуется вход
     list        Показать файлы на сервере
-    upload      Зашифровать и загрузить файл
-    download    Скачать и расшифровать файл
+    upload      Зашифровать ключом аккаунта и загрузить файл
+    download    Скачать и расшифровать ключом аккаунта
     delete      Удалить файл с сервера
 
   ФОНОВЫЕ ОПЕРАЦИИ
@@ -72,7 +71,7 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer func() { cancelSession() }()
 	defer c.jobs.Wait()
-	c.print("%s\n", help)
+	c.print("%s\n%s\n%s\n", help, keyStartHelp, keyExchangeHelp)
 	var token string
 	var pendingLogin chan string
 	for c.input.Scan() {
@@ -85,7 +84,7 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 		}
 		switch command := strings.TrimSpace(c.input.Text()); command {
 		case "", "help":
-			c.print("%s\n", help)
+			c.print("%s\n%s\n%s\n", help, keyStartHelp, keyExchangeHelp)
 		case "exit":
 			return nil
 		case "logout":
@@ -169,12 +168,16 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 			result := make(chan string, 1)
 			if c.start(command, func() error {
 				nextToken, err := client.Login(requestCtx, values[0], values[1])
+				if err == nil && errors.Is(client.AccountKeyStatus(nextToken), fileclient.ErrAccountKeyMissing) {
+					c.print("%s\n", fileclient.ErrAccountKeyMissing)
+				}
 				result <- nextToken
 				return err
 			}) {
 				pendingLogin = result
 			}
-		case "list", "upload", "download", "delete", "operations", "status", "resume", "cancel":
+		case "list", "upload", "download", "delete", "operations", "status", "resume", "cancel",
+			"key-init", "key-sync", "key-requests", "key-accept", "key-status", "key-confirm", "key-cancel":
 			if pendingLogin != nil {
 				c.print("Вход выполняется. Дождитесь результата или введите sync.\n")
 				continue
@@ -194,6 +197,28 @@ func runText(ctx context.Context, client *fileclient.Client, in io.Reader, out i
 }
 
 func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, token, command string) bool {
+	if labels, ok := keyFields[command]; ok {
+		values, ok := c.read(labels...)
+		if !ok {
+			return false
+		}
+		for i := range values {
+			values[i] = strings.TrimSpace(values[i])
+		}
+		run := func() error {
+			text, err := executeKey(ctx, client, token, command, values)
+			if text != "" {
+				c.print("%s\n", text)
+			}
+			return err
+		}
+		if command == "key-cancel" {
+			c.launch(command, run)
+		} else {
+			c.start(command, run)
+		}
+		return true
+	}
 	switch command {
 	case "operations":
 		c.start(command, func() error {
@@ -218,19 +243,6 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			return false
 		}
 		id := values[0]
-		if command == "resume" && client.DownloadAlgorithm(token, id) != "" {
-			values, ok := c.read("Ключ в hex")
-			if !ok {
-				return false
-			}
-			key, e := hex.DecodeString(strings.TrimSpace(values[0]))
-			if e != nil || len(key) == 0 {
-				c.print("Неверный формат ключа.\n")
-				return true
-			}
-			c.start(command, func() error { return client.Resume(ctx, token, id, key) })
-			return true
-		}
 		if command == "cancel" {
 			c.launch(command, func() error { return c.cancelOperation(ctx, client, token, id) })
 			return true
@@ -273,20 +285,19 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 		}
 		c.start(command, func() error { return client.Delete(ctx, token, values[0]) })
 	case "upload", "download":
-		values, ok := c.read("Имя файла на сервере", "Локальный путь", "Алгоритм (macguffin или magenta)", "Ключ в hex")
+		labels := []string{"Имя файла на сервере", "Локальный путь"}
+		if command == "upload" {
+			labels = append(labels, "Алгоритм (macguffin или magenta)")
+		}
+		values, ok := c.read(labels...)
 		if !ok {
 			return false
 		}
-		key, err := hex.DecodeString(strings.TrimSpace(values[3]))
-		if err != nil || len(key) == 0 {
-			c.print("Введите ключ шестнадцатеричными парами.\n")
-			return true
-		}
 		c.start(command, func() error {
 			if command == "upload" {
-				return client.UploadFile(ctx, token, values[0], values[2], key, values[1])
+				return client.UploadAccountFile(ctx, token, values[0], strings.TrimSpace(values[2]), values[1])
 			}
-			return client.DownloadFile(ctx, token, values[0], values[2], key, values[1])
+			return client.DownloadAccountFile(ctx, token, values[0], values[1])
 		})
 	}
 	return true
@@ -297,7 +308,7 @@ func (c *console) read(labels ...string) ([]string, bool) {
 	for _, label := range labels {
 		c.print("%s:\n", label)
 		var value string
-		if c.tty != nil && (label == "Пароль" || label == "Ключ в hex") {
+		if c.tty != nil && label == "Пароль" {
 			raw, err := secretLine(c.tty)
 			if err != nil {
 				c.print("Ошибка безопасного ввода.\n")

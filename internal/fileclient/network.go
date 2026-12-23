@@ -14,10 +14,11 @@ import (
 )
 
 type session struct {
-	pair   fileapi.Session
-	user   string
-	flight *flight
-	active map[string]bool
+	pair      fileapi.Session
+	user      string
+	flight    *flight
+	active    map[string]bool
+	exchanges map[string]*localExchange
 }
 type flight struct {
 	done chan struct{}
@@ -27,9 +28,18 @@ type flight struct {
 func (c *Client) saveSession(user string, p fileapi.Session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.sessions[p.Token] = &session{pair: p, user: user, active: map[string]bool{}}
+	c.sessions[p.Token] = &session{pair: p, user: user, active: map[string]bool{}, exchanges: map[string]*localExchange{}}
 }
-func (c *Client) forget(token string) { c.mu.Lock(); defer c.mu.Unlock(); delete(c.sessions, token) }
+func (c *Client) forget(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.sessions[token]; s != nil {
+		for _, x := range s.exchanges {
+			x.stop()
+		}
+	}
+	delete(c.sessions, token)
+}
 func (c *Client) access(token string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

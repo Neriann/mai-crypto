@@ -1,7 +1,6 @@
 package filecli
 
 import (
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,31 +13,35 @@ import (
 	"github.com/gdamore/tcell/v2"
 )
 
-var commands = strings.Fields("help login register logout list upload download delete operations status resume cancel wait sync exit")
+var startupCommands = strings.Fields("help login register logout list upload download delete operations status resume cancel wait sync exit key-init key-sync")
+var commands = append(slices.Clone(startupCommands), strings.Fields("key-requests key-accept key-status key-confirm key-cancel")...)
 var fields = map[string][]string{
 	"login": {"Логин", "Пароль"}, "register": {"Логин", "Пароль"},
-	"upload":   {"Имя на сервере", "Путь к исходнику", "Алгоритм", "Ключ hex"},
-	"download": {"Имя на сервере", "Путь назначения", "Алгоритм", "Ключ hex"},
+	"upload":   {"Имя на сервере", "Путь к исходнику", "Алгоритм"},
+	"download": {"Имя на сервере", "Путь назначения"},
 	"delete":   {"Имя на сервере"},
 	"status":   {"operation_id"}, "resume": {"operation_id"},
 	"cancel": {"#задача или operation_id"},
 	"logout": {"cancel / wait / Esc"},
 }
 
+func commandFields(command string) []string {
+	if labels, ok := keyFields[command]; ok {
+		return labels
+	}
+	return fields[command]
+}
+
 func (u *terminal) field() string {
 	if u.form == "" {
 		return ""
 	}
-	if u.resumeAlgorithm != "" {
-		return "Ключ hex"
-	}
-	return fields[u.form][len(u.values)]
+	return commandFields(u.form)[len(u.values)]
 }
-func (u *terminal) secret() bool      { return u.field() == "Пароль" || u.field() == "Ключ hex" }
+func (u *terminal) secret() bool      { return u.field() == "Пароль" }
 func (u *terminal) setInput(s string) { clear(u.input); u.input = []rune(s); u.cursor = len(u.input) }
 func (u *terminal) reset() {
 	u.setInput("")
-	u.resumeAlgorithm = ""
 	u.form = ""
 	u.values = nil
 	u.hint = ""
@@ -154,7 +157,7 @@ func (u *terminal) command(cmd string) {
 	u.note(accent, "› "+cmd)
 	switch cmd {
 	case "help":
-		u.note(normal, terminalHelp)
+		u.note(normal, terminalHelp+"\n"+keyExchangeHelp)
 		u.scroll = -1
 		return
 	case "wait":
@@ -189,7 +192,7 @@ func (u *terminal) command(cmd string) {
 			return
 		}
 	}
-	if fields[cmd] != nil {
+	if commandFields(cmd) != nil {
 		u.form = cmd
 		return
 	}
@@ -236,12 +239,6 @@ func (u *terminal) submit(v string) {
 			u.hint = "Введите magenta или macguffin"
 			return
 		}
-	case "Ключ hex":
-		_, e := hex.DecodeString(v)
-		if e != nil || len(v) != 32 && !(u.keyAlgorithm() == "magenta" && (len(v) == 48 || len(v) == 64)) {
-			u.hint = u.keyHint()
-			return
-		}
 	case "cancel / wait / Esc":
 		if v != "wait" && v != "cancel" {
 			u.hint = "Выберите cancel, wait или нажмите Esc"
@@ -262,6 +259,11 @@ func (u *terminal) submit(v string) {
 			}
 		}
 		return
+	case exchangeLabel:
+		if !validation.ValidID(v) {
+			u.hint = "ID обмена · 32 строчные hex-цифры"
+			return
+		}
 	case "operation_id", "#задача или operation_id":
 		if u.form == "cancel" && strings.HasPrefix(v, "#") {
 			id, _ := strconv.Atoi(v[1:])
@@ -283,31 +285,21 @@ func (u *terminal) submit(v string) {
 		}
 	}
 	u.values = append(u.values, v)
-	if u.form == "resume" && len(u.values) == 1 {
-		u.resumeAlgorithm = u.client.DownloadAlgorithm(u.token, v)
-	}
 	if len(u.values) == u.steps() {
 		cmd, args := u.form, u.values
 		u.reset()
 		u.start(cmd, args)
 	}
 }
-func (u *terminal) keyHint() string {
-	if u.keyAlgorithm() == "magenta" {
-		return "MAGENTA · 32, 48 или 64 hex-цифры"
-	}
-	return "MacGuffin · 32 hex-цифры"
-}
 
-const terminalHelp = `
-СЕАНС
+const terminalHelp = `СЕАНС
   register   Создать аккаунт
   login      Войти
   logout     Выйти из аккаунта
   exit       Дождаться задач и закрыть
 ФАЙЛЫ
-  upload     Зашифровать и отправить файл
-  download   Скачать и расшифровать в новый файл
+  upload     Зашифровать ключом аккаунта и отправить файл
+  download   Скачать и расшифровать ключом аккаунта
   list       Список файлов
   delete     Удалить файл
 ЗАДАЧИ
@@ -316,17 +308,9 @@ const terminalHelp = `
   resume     Повторить отправку или скачивание по ID
   cancel     Остановить задачу или отменить операцию по ID
   wait       Уведомить в фоне
-  sync       Дождаться в этом окне`
+  sync       Дождаться в этом окне
+` + keyStartHelp
 
 func (u *terminal) steps() int {
-	if u.resumeAlgorithm != "" {
-		return 2
-	}
-	return len(fields[u.form])
-}
-func (u *terminal) keyAlgorithm() string {
-	if u.resumeAlgorithm != "" {
-		return strings.ToLower(u.resumeAlgorithm)
-	}
-	return u.values[2]
+	return len(commandFields(u.form))
 }

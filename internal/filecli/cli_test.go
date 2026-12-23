@@ -35,23 +35,22 @@ func TestConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	source, destination := filepath.Join(dir, "input file"), filepath.Join(dir, "output file")
-	missing := filepath.Join(dir, "wrong key")
+	missing := filepath.Join(dir, "missing file")
 	message := []byte{0, 0xff, 0x42}
 	if err := os.WriteFile(source, message, 0600); err != nil {
 		t.Fatal(err)
 	}
-	key := "000102030405060708090a0b0c0d0e0f"
-	wrongKey := "ff0102030405060708090a0b0c0d0e0f"
 	commands := []string{
 		"bad-command", "list", "help",
 		"register", "alice", "password12", "sync",
 		"login", "alice", "password12", "sync",
-		"upload", "the file", source, "magenta", "not-hex",
-		"upload", "the file", source, "magenta", key, "sync",
+		"upload", "the file", source, "magenta", "sync",
+		"key-init", "sync",
+		"upload", "the file", source, "magenta", "sync",
 		"list", "sync",
-		"download", "the file", missing, "magenta", wrongKey, "sync",
-		"download", "the file", destination, "magenta", key, "sync",
-		"download", "the file", destination, "magenta", key, "sync",
+		"download", "absent", missing, "sync",
+		"download", "the file", destination, "sync",
+		"download", "the file", destination, "sync",
 		"delete", "the file", "sync", "list", "sync", "exit",
 	}
 	var output bytes.Buffer
@@ -60,7 +59,7 @@ func TestConsole(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"Неизвестная команда", "Сначала выполните login", "register: готово", "login: готово",
-		"Введите ключ", "upload: готово", "/files/alice/the file", "wrong key/algorithm",
+		"key-sync", "ключ аккаунта отсутствует", "key-init: готово", "upload: готово", "/files/alice/the file", "HTTP 404",
 		"download: готово", "file already exists", "delete: готово", "Файлов пока нет",
 	} {
 		if !strings.Contains(output.String(), expected) {
@@ -72,7 +71,7 @@ func TestConsole(t *testing.T) {
 		t.Errorf("output file = %x, %v", got, err)
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
-		t.Errorf("wrong key produced a file: %v", err)
+		t.Errorf("failed download produced a file: %v", err)
 	}
 }
 
@@ -164,7 +163,8 @@ func TestConsoleWaitAllowsConcurrentCommands(t *testing.T) {
 	})
 	commands := []string{
 		"login", "alice", "password12", "sync",
-		"upload", "large", source, "magenta", "000102030405060708090a0b0c0d0e0f",
+		"key-init", "sync",
+		"upload", "large", source, "magenta",
 		"wait", "list", "delete", "other", "exit",
 	}
 	done := make(chan error, 1)
@@ -390,7 +390,7 @@ func TestLogoutUploadOrder(t *testing.T) {
 			var out bytes.Buffer
 			done := make(chan error, 1)
 			go func() { done <- Run(t.Context(), client, in, &out) }()
-			fmt.Fprintf(input, "login\nu\npassword\nsync\nupload\nf\n%s\nmagenta\n000102030405060708090a0b0c0d0e0f\n", source)
+			fmt.Fprintf(input, "login\nu\npassword\nsync\nkey-init\nsync\nupload\nf\n%s\nmagenta\n", source)
 			var id string
 			select {
 			case id = <-started:

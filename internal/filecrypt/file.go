@@ -17,6 +17,7 @@ const (
 	MaxPlaintext = 8 << 20
 	MaxEnvelope  = MaxPlaintext + 4 + 1 + 2*magenta.BlockSize + sha256.Size
 	magic        = "MAI1"
+	accountMagic = "MAI2"
 )
 
 var (
