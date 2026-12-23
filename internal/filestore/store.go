@@ -2,6 +2,8 @@ package filestore
 
 import (
 	"bytes"
+	"coursework/internal/domain"
+	"coursework/internal/validation"
 	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
@@ -11,7 +13,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,42 +20,46 @@ import (
 	"coursework/internal/fileapi"
 )
 
+// Compatibility aliases for existing store callers.
 var (
-	ErrDraining = errors.New("server is shutting down")
-	ErrName     = errors.New("invalid login or file name")
-	ErrConflict = errors.New("already exists")
-	ErrNotFound = errors.New("file not found")
-	ErrEmpty    = errors.New("empty file body")
+	ErrDraining = domain.ErrDraining
+	ErrName     = domain.ErrName
+	ErrConflict = domain.ErrConflict
+	ErrNotFound = domain.ErrNotFound
+	ErrEmpty    = domain.ErrEmpty
 )
 
-var (
-	loginPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	namePattern  = regexp.MustCompile(`^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$`)
-)
-
-func ValidLogin(login string) bool { return loginPattern.MatchString(login) }
-
-func ValidName(name string) bool {
-	return len(name) <= 200 && namePattern.MatchString(name)
-}
+func ValidLogin(login string) bool { return validation.ValidLogin(login) }
+func ValidName(name string) bool   { return validation.ValidName(name) }
+func ValidID(id string) bool       { return validation.ValidID(id) }
 
 type Store struct {
-	closed       atomic.Bool
-	draining     bool // guarded by mu
-	startupRowID int64
-	root         *os.Root
-	db           *sql.DB
-	lock         *os.File
-	box          cipher.AEAD
-	mu           sync.Mutex
-	now          func() time.Time
-	downloads    map[string]map[*os.File]bool
-	active       map[string]map[string]*atomic.Bool
-	stop         chan struct{}
-	wg           sync.WaitGroup
+	publicationTimeout time.Duration
+	closed             atomic.Bool
+	draining           bool // guarded by mu
+	startupRowID       int64
+	root               *os.Root
+	db                 *sql.DB
+	lock               *os.File
+	box                cipher.AEAD
+	mu                 sync.Mutex
+	now                func() time.Time
+	downloads          map[string]map[*os.File]bool
+	active             map[string]map[string]*atomic.Bool
+	stop               chan struct{}
+	wg                 sync.WaitGroup
 }
 
+const DefaultPublicationTimeout = 24 * time.Hour
+
 func Open(directory string) (*Store, error) {
+	return OpenWithPublicationTimeout(directory, DefaultPublicationTimeout)
+}
+
+func OpenWithPublicationTimeout(directory string, timeout time.Duration) (*Store, error) {
+	if timeout <= 0 {
+		return nil, errors.New("publication timeout must be positive")
+	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
 	}
@@ -62,7 +67,7 @@ func Open(directory string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{root: root, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
+	s := &Store{root: root, publicationTimeout: timeout, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
 	if err := s.init(directory); err != nil {
 		s.Close()
 		return nil, err
@@ -146,27 +151,21 @@ func (s *Store) List(login string) ([]fileapi.File, error) {
 	}
 	// Keep the file mtime for files without a matching upload or newer than
 	// the last recorded upload.
-	rows, err := s.db.Query(`SELECT name,size,MAX(updated_at) FROM operations
- WHERE login=? AND kind='upload' AND status='completed' GROUP BY name`, login)
+	names := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		names[path.Base(file.Path)] = struct{}{}
+	}
+	metadata, err := s.journal().LatestUploads(login, names)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	byName := make(map[string]*fileapi.File, len(files))
-	for i := range files {
-		byName[path.Base(files[i].Path)] = &files[i]
-	}
-	for rows.Next() {
-		var name string
-		var size, added int64
-		if err = rows.Scan(&name, &size, &added); err != nil {
-			return nil, err
-		}
-		if f := byName[name]; f != nil && f.Size == size && added >= f.AddedAt {
-			f.AddedAt = added
+	for i, file := range files {
+		latest, found := metadata[path.Base(file.Path)]
+		if found && latest.Size == file.Size && latest.AddedAt >= file.AddedAt {
+			files[i].AddedAt = latest.AddedAt
 		}
 	}
-	return files, rows.Err()
+	return files, nil
 }
 
 func (s *Store) OpenFile(login, name string) (*os.File, error) {

@@ -13,9 +13,10 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"coursework/internal/domain"
 	"coursework/internal/fileapi"
 	"coursework/internal/filecrypt"
-	"coursework/internal/filestore"
+	"coursework/internal/validation"
 )
 
 // Local only. The destination and algorithm never go to the server.
@@ -58,7 +59,7 @@ func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string
 
 // DownloadAlgorithm lets the two consoles ask for a fresh key on resume.
 func (c *Client) DownloadAlgorithm(token, id string) string {
-	if !filestore.ValidID(id) {
+	if !validation.ValidID(id) {
 		return ""
 	}
 	path := filepath.Join(c.folder(token), id)
@@ -119,10 +120,13 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 		}
 		if resume {
 			if o.Type != fileapi.Download || o.Name != p.Name {
-				return filestore.ErrConflict
+				return domain.ErrConflict
 			}
 			if o.Status == fileapi.Expired {
 				return ErrExpired
+			}
+			if o.Status == fileapi.PublicationUnknown {
+				return domain.ErrConflict
 			}
 			if o.Status != fileapi.Pending {
 				c.finish(token, p.ID)
@@ -234,8 +238,8 @@ func (c *Client) publication(ctx context.Context, token, id, action string, r re
 		if o.Status == fileapi.Cancelled {
 			return ErrCancelled
 		}
-		if o.Digest != r.Digest || action == "complete" && o.Status != fileapi.Completed || o.Status != fileapi.Completed && o.Status != fileapi.Pending {
-			return filestore.ErrConflict
+		if o.Digest != r.Digest || action == "complete" && o.Status != fileapi.Completed || o.Status != fileapi.Completed && o.Status != fileapi.Pending && o.Status != fileapi.PublicationUnknown {
+			return domain.ErrConflict
 		}
 		return nil
 	})
@@ -331,7 +335,7 @@ func (r receipt) linked(ctx context.Context, dest string) (bool, error) {
 		return false, e
 	}
 	if hex.EncodeToString(h.Sum(nil)) != r.PlainHash {
-		return false, filestore.ErrConflict
+		return false, domain.ErrConflict
 	}
 	return true, syncDirectory(filepath.Dir(dest))
 }
@@ -387,7 +391,7 @@ func (c *Client) recoverDownload(ctx context.Context, token, id string) (o filea
 		return o, false, e
 	}
 	if p.Type != fileapi.Download || p.ID != id {
-		return o, false, filestore.ErrConflict
+		return o, false, domain.ErrConflict
 	}
 	return c.resolveReceipt(ctx, token, path, p)
 }

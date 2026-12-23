@@ -12,8 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 
+	"coursework/internal/domain"
 	"coursework/internal/fileapi"
-	"coursework/internal/filestore"
+	"coursework/internal/validation"
 )
 
 func (c *Client) folder(token string) string {
@@ -32,7 +33,7 @@ func (c *Client) Local(token string) ([]string, error) {
 	}
 	var ids []string
 	for _, entry := range entries {
-		if filestore.ValidID(entry.Name()) {
+		if validation.ValidID(entry.Name()) {
 			ids = append(ids, entry.Name())
 		}
 	}
@@ -49,13 +50,13 @@ func (c *Client) Operations(ctx context.Context, token string) ([]fileapi.Operat
 	}
 	dir := c.folder(token)
 	for i, o := range list {
-		if (o.Type != fileapi.Download && o.Status != fileapi.Expired) || !filestore.ValidID(o.ID) {
+		if (o.Type != fileapi.Download && o.Status != fileapi.Expired) || !validation.ValidID(o.ID) {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(dir, o.ID)); os.IsNotExist(err) {
 			continue
 		}
-		if o.Status == fileapi.Pending {
+		if o.Status == fileapi.Pending || o.Status == fileapi.PublicationUnknown {
 			if updated, ok, err := c.recoverDownload(ctx, token, o.ID); err != nil {
 				return nil, err
 			} else if ok {
@@ -68,8 +69,8 @@ func (c *Client) Operations(ctx context.Context, token string) ([]fileapi.Operat
 	return list, nil
 }
 func (c *Client) Operation(ctx context.Context, token, id string, cancel bool) (fileapi.Operation, error) {
-	if !filestore.ValidID(id) {
-		return fileapi.Operation{}, filestore.ErrName
+	if !validation.ValidID(id) {
+		return fileapi.Operation{}, domain.ErrName
 	}
 	if o, ok, err := c.recoverDownload(ctx, token, id); err != nil || ok && !cancel {
 		return o, err
@@ -85,8 +86,8 @@ func (c *Client) Operation(ctx context.Context, token, id string, cancel bool) (
 }
 
 func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel bool) (o fileapi.Operation, err error) {
-	if !filestore.ValidID(id) {
-		return o, filestore.ErrName
+	if !validation.ValidID(id) {
+		return o, domain.ErrName
 	}
 	route := fileapi.Operations + "/" + id
 	method := "GET"
@@ -201,7 +202,7 @@ func (c *Client) registerOperation(ctx context.Context, token string, o fileapi.
 			return ErrCancelled
 		}
 		if remote.Name != o.Name || remote.Type != o.Type || remote.Status != fileapi.Pending || remote.Digest != "" {
-			return filestore.ErrConflict
+			return domain.ErrConflict
 		}
 		return nil
 	}
@@ -263,8 +264,8 @@ func (c *Client) seal(path string, o *fileapi.Operation, write func(io.Writer) e
 	return e
 }
 func (c *Client) Resume(ctx context.Context, token, id string, key ...[]byte) (err error) {
-	if !filestore.ValidID(id) {
-		return filestore.ErrName
+	if !validation.ValidID(id) {
+		return domain.ErrName
 	}
 	b, e := os.ReadFile(filepath.Join(c.folder(token), id))
 	if os.IsNotExist(e) {
@@ -370,7 +371,7 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 					return ErrCancelled
 				}
 				if remote.Type == fileapi.Download || remote.Name != o.Name || (remote.Digest != "" || remote.Status == fileapi.Completed) && remote.Digest != o.Digest {
-					return filestore.ErrConflict
+					return domain.ErrConflict
 				}
 				if remote.Status == fileapi.Completed {
 					c.finish(token, o.ID)

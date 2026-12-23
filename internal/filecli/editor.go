@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode"
 
-	"coursework/internal/filestore"
+	"coursework/internal/validation"
 	"github.com/gdamore/tcell/v2"
 )
 
@@ -202,7 +202,7 @@ func (u *terminal) submit(v string) {
 	}
 	switch field {
 	case "Логин":
-		if !filestore.ValidLogin(v) {
+		if !validation.ValidLogin(v) {
 			u.hint = "1–64 символа: A–Z, a–z, 0–9, _ или -"
 			return
 		}
@@ -212,7 +212,7 @@ func (u *terminal) submit(v string) {
 			return
 		}
 	case "Имя на сервере":
-		if !filestore.ValidName(v) {
+		if !validation.ValidName(v) {
 			u.hint = "Имя без каталогов, до 200 байт, начните с буквы или цифры"
 			return
 		}
@@ -277,7 +277,7 @@ func (u *terminal) submit(v string) {
 			u.hint = "Нет такой активной задачи"
 			return
 		}
-		if !filestore.ValidID(v) {
+		if !validation.ValidID(v) {
 			u.hint = "ID из operations · 32 строчные hex-цифры"
 			return
 		}

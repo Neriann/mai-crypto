@@ -13,9 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"coursework/internal/domain"
 	"coursework/internal/fileapi"
 	"coursework/internal/filecrypt"
-	"coursework/internal/filestore"
+	"coursework/internal/validation"
 )
 
 type Client struct {
@@ -157,8 +158,8 @@ func (c *Client) Delete(ctx context.Context, token, name string) error {
 }
 
 func fileRoute(name string) (string, error) {
-	if !filestore.ValidName(name) {
-		return "", filestore.ErrName
+	if !validation.ValidName(name) {
+		return "", domain.ErrName
 	}
 	return fileapi.Files + "/" + url.PathEscape(name), nil
 }

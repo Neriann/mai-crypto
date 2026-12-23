@@ -1,7 +1,7 @@
 package fileclient
 
 import (
-	"coursework/internal/filestore"
+	"coursework/internal/validation"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -65,7 +65,7 @@ func cleanup(dir string) error {
 	}
 	for _, entry := range entries {
 		id, ok := strings.CutPrefix(entry.Name(), "task-")
-		if !ok || !filestore.ValidID(id) || !entry.Type().IsRegular() {
+		if !ok || !validation.ValidID(id) || !entry.Type().IsRegular() {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())

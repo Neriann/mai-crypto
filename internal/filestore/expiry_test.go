@@ -10,7 +10,14 @@ import (
 )
 
 func clockStore(t *testing.T) (*Store, func(time.Duration)) {
-	s := openTest(t, t.TempDir())
+	return clockStoreWithTimeout(t, DefaultPublicationTimeout)
+}
+
+func clockStoreWithTimeout(t *testing.T, timeout time.Duration) (*Store, func(time.Duration)) {
+	t.Helper()
+	s, err := OpenWithPublicationTimeout(t.TempDir(), timeout)
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
 	must(t, s.SaveAccount("u", make([]byte, 48)))
 	now := time.Now()
 	s.mu.Lock()
@@ -89,9 +96,10 @@ func TestExpiryDuringTransfers(t *testing.T) {
 	must(t, e)
 	advance(25 * time.Hour)
 	must(t, s.expirePending())
-	for _, id := range []string{a, b, c} {
+	for _, id := range []string{a, b} {
 		expectState(t, s, id, "pending")
 	}
+	expectState(t, s, c, "publication_unknown")
 	must(t, w.CloseWithError(io.ErrUnexpectedEOF))
 	if !errors.Is(<-done, io.ErrUnexpectedEOF) {
 		t.Fatal("expected interruption")
@@ -99,9 +107,10 @@ func TestExpiryDuringTransfers(t *testing.T) {
 	must(t, f.Close())
 	advance(23 * time.Hour)
 	must(t, s.expirePending())
-	for _, id := range []string{a, b, c} {
+	for _, id := range []string{a, b} {
 		expectState(t, s, id, "pending")
 	}
+	expectState(t, s, c, "publication_unknown")
 	advance(time.Hour)
 	must(t, s.expirePending())
 	expectState(t, s, a, "expired")
@@ -133,4 +142,59 @@ func TestExpiryRestart(t *testing.T) {
 	must(t, s.Close())
 	s = openTest(t, dir)
 	expectState(t, s, id, "expired")
+}
+
+func TestPublicationUnknown(t *testing.T) {
+	s, advance := clockStore(t)
+	must(t, s.Save("u", "file", []byte("data")))
+	id, ticket, other, sum := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 64)
+	must(t, s.RegisterDownload("u", id, "file"))
+	_, err := s.PublishDownload("u", id, "prepare", ticket, sum)
+	must(t, err)
+	advance(24 * time.Hour)
+	must(t, s.expirePending())
+	expectState(t, s, id, "publication_unknown")
+	if _, err := s.Operation("u", id, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cancel with unresolved publication: %v", err)
+	}
+	if _, err := s.PublishDownload("u", id, "complete", other, sum); !errors.Is(err, ErrConflict) {
+		t.Fatalf("completion with wrong ticket: %v", err)
+	}
+	for range 2 {
+		o, err := s.PublishDownload("u", id, "complete", ticket, sum)
+		must(t, err)
+		if o.Status != "completed" {
+			t.Fatal(o)
+		}
+	}
+}
+
+func TestPublicationDeadlineAndLateRelease(t *testing.T) {
+	s, advance := clockStoreWithTimeout(t, time.Minute)
+	must(t, s.Save("u", "file", []byte("data")))
+	id, ticket, sum := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 64)
+	must(t, s.RegisterDownload("u", id, "file"))
+	first, err := s.PublishDownload("u", id, "prepare", ticket, sum)
+	must(t, err)
+	advance(40 * time.Second)
+	must(t, s.RegisterDownload("u", id, "file"))
+	retry, err := s.PublishDownload("u", id, "prepare", ticket, sum)
+	must(t, err)
+	if retry.UpdatedAt != first.UpdatedAt {
+		t.Fatal("retry extended publication deadline")
+	}
+	advance(20 * time.Second)
+	must(t, s.expirePending())
+	expectState(t, s, id, "publication_unknown")
+	if _, err := s.PublishDownload("u", id, "release", id, sum); !errors.Is(err, ErrConflict) {
+		t.Fatalf("release using the wrong ticket: %v", err)
+	}
+	o, err := s.PublishDownload("u", id, "release", ticket, sum)
+	must(t, err)
+	if o.Status != "pending" {
+		t.Fatal(o)
+	}
+	stream, err := s.OpenDownload("u", id, "file")
+	must(t, err)
+	must(t, stream.Close())
 }

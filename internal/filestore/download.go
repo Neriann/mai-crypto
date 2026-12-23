@@ -54,9 +54,7 @@ func (s *Store) RegisterDownload(user, id, name string) error {
 		return e
 	}
 	now := s.now().UnixNano()
-	_, e = s.db.Exec(`INSERT INTO operations(login,id,name,digest,status,size,kind,source,created_at,updated_at)
- VALUES(?,?,?,'','pending',?,'download',?,?,?)`, user, id, name, n, version, now, now)
-	return e
+	return s.journal().InsertDownload(user, id, name, version, n, now)
 }
 
 // A tracked stream holds the operation active until its handler exits.
@@ -119,7 +117,7 @@ func (s *Store) OpenDownload(user, id, name string) (*DownloadStream, error) {
 	version, n, e := sourceVersion(f)
 	var match bool
 	if e == nil {
-		e = s.db.QueryRow("SELECT source=? AND claim='' FROM operations WHERE login=? AND id=?", version, user, id).Scan(&match)
+		match, e = s.journal().DownloadMatches(user, id, version)
 	}
 	if e == nil && (!match || n != o.Size) {
 		e = ErrConflict
@@ -155,18 +153,22 @@ func (s *Store) PublishDownload(user, id, action, ticket, sum string) (fileapi.O
 	if o.Type != fileapi.Download || o.Digest != "" && o.Digest != sum {
 		return o, ErrConflict
 	}
-	if o.Status != fileapi.Pending {
+	if o.Status != fileapi.Pending && o.Status != fileapi.PublicationUnknown {
 		return o, nil
 	}
-	var claim string
-	if e = s.db.QueryRow("SELECT claim FROM operations WHERE login=? AND id=?", user, id).Scan(&claim); e != nil {
+	claim, e := s.journal().Claim(user, id)
+	if e != nil {
 		return o, e
 	}
 	if claim != "" && claim != ticket {
 		return o, ErrConflict
 	}
+	previous := o.Status
 	switch action {
 	case "prepare":
+		if claim != "" {
+			return o, nil
+		}
 		claim = ticket
 	case "complete":
 		if claim == "" {
@@ -176,12 +178,16 @@ func (s *Store) PublishDownload(user, id, action, ticket, sum string) (fileapi.O
 		claim = ""
 	case "release":
 		claim = ""
+		o.Status = fileapi.Pending
 	default:
 		return o, ErrName
 	}
-	_, e = s.db.Exec("UPDATE operations SET claim=?,status=?,digest=?,updated_at=? WHERE login=? AND id=?", claim, o.Status, sum, s.now().UnixNano(), user, id)
+	e = s.journal().SavePublication(user, id, claim, o.Status, sum, s.now().UnixNano())
 	if e != nil {
 		return o, e
+	}
+	if previous != o.Status {
+		s.transition(id, o.Status)
 	}
 	return s.lookup(user, id)
 }

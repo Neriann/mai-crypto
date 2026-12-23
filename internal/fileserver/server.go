@@ -3,18 +3,24 @@ package fileserver
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 
 	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
+	"coursework/internal/server/service"
 )
 
-type Server struct{ store *filestore.Store }
+type Server struct {
+	store *filestore.Store
+	auth  service.Auth
+}
 
 func New(store *filestore.Store) http.Handler {
-	s := &Server{store: store}
+	s := &Server{store: store, auth: service.NewAuth(store)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+fileapi.Register, func(w http.ResponseWriter, r *http.Request) {
 		s.credentials(w, r, true)
@@ -23,7 +29,7 @@ func New(store *filestore.Store) http.Handler {
 		s.credentials(w, r, false)
 	})
 	mux.HandleFunc("POST "+fileapi.Logout, s.logout)
-	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, "", bearer(r)) })
+	mux.HandleFunc("POST "+fileapi.Refresh, func(w http.ResponseWriter, r *http.Request) { s.issue(w, bearer(r)) })
 	mux.HandleFunc("POST "+fileapi.Operations, s.withLogin(s.registerOperation))
 	mux.HandleFunc("GET "+fileapi.Operations, s.withLogin(s.operations))
 	mux.HandleFunc("GET "+fileapi.Operations+"/{id}", s.withLogin(s.operations))
@@ -34,7 +40,7 @@ func New(store *filestore.Store) http.Handler {
 	mux.HandleFunc("GET "+fileapi.Files+"/{name}", s.withLogin(s.download))
 	mux.HandleFunc("HEAD "+fileapi.Files+"/{name}", s.withLogin(s.stat))
 	mux.HandleFunc("DELETE "+fileapi.Files+"/{name}", s.withLogin(s.delete))
-	return mux
+	return observe(mux)
 }
 
 func (s *Server) withLogin(action func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
@@ -65,6 +71,7 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
 		storeError(w, filestore.ErrName)
 		return
 	}
+	logTransferStart(w, r)
 	o, err := s.store.Upload(login, r.Header.Get("Operation-ID"), name, r.Header.Get("Content-SHA256"), r.Body)
 	if err != nil {
 		storeError(w, err)
@@ -103,6 +110,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 		return
 	}
 	defer file.Close()
+	logTransferStart(w, r)
 	info, err := file.Stat()
 	if err != nil {
 		storeError(w, err)
@@ -110,7 +118,8 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, login string) 
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if _, err := io.CopyBuffer(w, struct{ io.Reader }{file}, make([]byte, 64*1024)); err != nil {
+	_, err = io.CopyBuffer(w, struct{ io.Reader }{file}, make([]byte, 64*1024))
+	if err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -136,6 +145,7 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, filestore.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
 	default:
+		slog.Error("storage operation failed", "request_id", w.Header().Get("X-Request-ID"), "error", fmt.Sprintf("%T", err))
 		fail(w, http.StatusInternalServerError, "storage error")
 	}
 }
@@ -173,6 +183,7 @@ func (s *Server) registerOperation(w http.ResponseWriter, r *http.Request, user 
 		storeError(w, err)
 		return
 	}
+	slog.InfoContext(r.Context(), "operation registered", "request_id", w.Header().Get("X-Request-ID"), "operation_id", intent.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

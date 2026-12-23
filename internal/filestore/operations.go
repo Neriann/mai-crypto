@@ -3,8 +3,9 @@ package filestore
 import (
 	"context"
 	"coursework/internal/fileapi"
+	"coursework/internal/server/repository/sqlite"
+	"coursework/internal/server/storage"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -16,52 +17,32 @@ import (
 	"time"
 )
 
-var ValidID = regexp.MustCompile("^[0-9a-f]{32}$").MatchString
 var validDigest = regexp.MustCompile("^[0-9a-f]{64}$").MatchString
 
-func (s *Store) lookup(user, id string) (o fileapi.Operation, err error) {
-	var claim string
-	o.ID = id
-	err = s.db.QueryRow("SELECT kind,name,digest,status,size,created_at,updated_at,claim FROM operations WHERE login=? AND id=?", user, id).Scan(&o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt, &claim)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrNotFound
+func (s *Store) journal() sqlite.Operations { return sqlite.Operations{DB: s.db} }
+
+func (s *Store) lookup(user, id string) (fileapi.Operation, error) {
+	o, claim, err := s.journal().Lookup(user, id)
+	if err != nil {
+		return o, err
 	}
-	if err == nil {
-		return s.expire(user, o, claim)
-	}
-	return
+	return s.expire(user, o, claim)
 }
+
 func (s *Store) Operations(user string) ([]fileapi.Operation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.listOperations(user, true)
-}
-func (s *Store) listOperations(user string, checkExpiry bool) ([]fileapi.Operation, error) {
-	rows, err := s.db.Query("SELECT id,kind,name,digest,status,size,created_at,updated_at,claim FROM operations WHERE login=? ORDER BY rowid DESC", user)
+	list, err := s.journal().List(user)
 	if err != nil {
-		return nil, err
+		return list, err
 	}
-	defer rows.Close()
-	list := []fileapi.Operation{}
-	var due []int
-	cutoff := s.now().Add(-pendingTTL).UnixNano()
-	for rows.Next() {
-		var o fileapi.Operation
-		var claim string
-		if err = rows.Scan(&o.ID, &o.Type, &o.Name, &o.Digest, &o.Status, &o.Size, &o.CreatedAt, &o.UpdatedAt, &claim); err != nil {
-			return nil, err
-		}
-		if checkExpiry && o.Status == fileapi.Pending && o.UpdatedAt <= cutoff && claim == "" {
-			due = append(due, len(list))
-		}
-		list = append(list, o)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, i := range due {
-		if list[i], err = s.lookup(user, list[i].ID); err != nil {
-			return nil, err
+	cutoff := s.now().Add(-min(pendingTTL, s.publicationTimeout)).UnixNano()
+	for i, o := range list {
+		if o.Status == fileapi.Pending && o.UpdatedAt <= cutoff {
+			list[i], err = s.lookup(user, o.ID)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return list, nil
@@ -71,9 +52,10 @@ func (s *Store) complete(user string, o fileapi.Operation, n int64) error {
 	if err := s.syncDir("files/" + user); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec("UPDATE operations SET status='completed',size=?,updated_at=? WHERE login=? AND id=?", n, s.now().UnixNano(), user, o.ID); err != nil {
+	if err := s.journal().CompleteUpload(user, o.ID, n, s.now().UnixNano()); err != nil {
 		return err
 	}
+	s.transition(o.ID, fileapi.Completed)
 	return s.root.Remove(witness(user, o.ID))
 }
 
@@ -111,15 +93,13 @@ func (s *Store) reconcile(user string, o fileapi.Operation) error {
 	return s.complete(user, o, n)
 }
 func (s *Store) reconcileName(user, name string) error {
-	list, err := s.listOperations(user, false)
+	list, err := s.journal().PendingUploads(user, name)
 	if err != nil {
 		return err
 	}
 	for _, o := range list {
-		if o.Type == fileapi.Upload && o.Status == fileapi.Pending && (name == "" || o.Name == name) {
-			if err = s.reconcile(user, o); err != nil {
-				return err
-			}
+		if err = s.reconcile(user, o); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -143,8 +123,9 @@ func (s *Store) recoverFiles() error {
 			return e
 		}
 		for _, v := range entries {
-			if strings.HasPrefix(v.Name(), ".body-") || strings.HasPrefix(v.Name(), ".op-") {
-				if e = s.root.Remove(dir + "/" + v.Name()); e != nil {
+			name := v.Name()
+			if strings.HasPrefix(name, ".body-") || strings.HasPrefix(name, ".op-") {
+				if e = s.root.Remove(dir + "/" + name); e != nil {
 					return e
 				}
 			}
@@ -172,24 +153,29 @@ func (s *Store) OperationWithType(user, id string, cancel bool, kind string) (fi
 			return o, ErrName
 		}
 		now := s.now().UnixNano()
-		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,kind,created_at,updated_at) VALUES(?,?,'','','cancelled',?,?,?)", user, id, kind, now, now)
+		err = s.journal().InsertCancellation(user, id, kind, now)
 		if err != nil {
 			return o, err
 		}
+		s.transition(id, fileapi.Cancelled)
 		return s.lookup(user, id)
+	}
+	if err == nil && cancel && o.Status == fileapi.PublicationUnknown {
+		return o, ErrConflict
 	}
 	if err != nil || o.Status != fileapi.Pending {
 		return o, err
 	}
 	if o.Type == fileapi.Download {
 		if cancel {
-			res, e := s.db.Exec("UPDATE operations SET status='cancelled',updated_at=? WHERE login=? AND id=? AND claim=''", s.now().UnixNano(), user, id)
+			changed, e := s.journal().UpdatePending(user, id, fileapi.Cancelled, s.now().UnixNano(), true)
 			if e != nil {
 				return o, e
 			}
-			if n, _ := res.RowsAffected(); n == 0 {
+			if !changed {
 				return o, ErrConflict
 			}
+			s.transition(id, fileapi.Cancelled)
 			for f := range s.downloads[user+"/"+id] {
 				f.Close()
 			}
@@ -200,8 +186,12 @@ func (s *Store) OperationWithType(user, id string, cancel bool, kind string) (fi
 		return o, err
 	}
 	if cancel {
-		if _, err = s.db.Exec("UPDATE operations SET status='cancelled',updated_at=? WHERE login=? AND id=? AND status='pending'", s.now().UnixNano(), user, id); err != nil {
+		changed, err := s.journal().UpdatePending(user, id, fileapi.Cancelled, s.now().UnixNano(), false)
+		if err != nil {
 			return o, err
+		}
+		if changed {
+			s.transition(id, fileapi.Cancelled)
 		}
 		for temp, stop := range s.active[user+"/"+id] {
 			stop.Store(true)
@@ -223,10 +213,7 @@ func (s *Store) Drain(ctx context.Context) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		var pending bool
-		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
-   SELECT 1 FROM operations WHERE rowid > ? AND status = 'pending'
-  )`, s.startupRowID).Scan(&pending)
+		pending, err := s.journal().PendingSince(ctx, s.startupRowID)
 		if err != nil || !pending {
 			return err
 		}
@@ -268,8 +255,7 @@ func (s *Store) RegisterUpload(user, id, name string) error {
 		return err
 	}
 	now := s.now().UnixNano()
-	_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES(?,?,?,'','pending',?,?)", user, id, name, now, now)
-	return err
+	return s.journal().InsertUpload(user, id, name, "", now)
 }
 
 func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool) (*os.File, error) {
@@ -284,7 +270,7 @@ func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool)
 			return nil, ErrDraining
 		}
 		now := s.now().UnixNano()
-		_, err = s.db.Exec("INSERT INTO operations(login,id,name,digest,status,created_at,updated_at) VALUES(?,?,?,?,'pending',?,?)", user, id, name, sum, now, now)
+		err = s.journal().InsertUpload(user, id, name, sum, now)
 		if err == nil {
 			o, err = s.lookup(user, id)
 		}
@@ -296,7 +282,7 @@ func (s *Store) beginUpload(user, id, name, sum, temp string, stop *atomic.Bool)
 		return nil, ErrExpired
 	}
 	if o.Type == fileapi.Upload && o.Name == name && o.Status == fileapi.Pending && (o.Digest == "" || o.Digest == sum) {
-		if _, err = s.db.Exec("UPDATE operations SET digest=?,updated_at=? WHERE login=? AND id=?", sum, s.now().UnixNano(), user, id); err != nil {
+		if err = s.journal().BindDigest(user, id, sum, s.now().UnixNano()); err != nil {
 			return nil, err
 		}
 		o.Digest = sum
@@ -381,10 +367,7 @@ func (s *Store) Upload(user, id, name, sum string, body io.Reader) (o fileapi.Op
 		return o, err
 	}
 	stage := witness(user, id)
-	if err = s.root.Rename(temp, stage); err != nil {
-		return o, err
-	}
-	if err = s.syncDir(dir); err != nil {
+	if err = storage.Stage(s.root, dir, temp, stage); err != nil {
 		return o, err
 	}
 	if err = s.root.Link(stage, dir+"/"+name); err != nil {

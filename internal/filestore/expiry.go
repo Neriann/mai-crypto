@@ -2,7 +2,7 @@ package filestore
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"time"
 
 	"coursework/internal/fileapi"
@@ -13,7 +13,7 @@ const pendingTTL = 24 * time.Hour
 var ErrExpired = errors.New("operation expired")
 
 func (s *Store) expiryLoop() {
-	tick := time.NewTicker(10 * time.Minute)
+	tick := time.NewTicker(max(time.Second, min(10*time.Minute, s.publicationTimeout)))
 	defer tick.Stop()
 	for {
 		select {
@@ -21,7 +21,7 @@ func (s *Store) expiryLoop() {
 			return
 		case <-tick.C:
 			if err := s.expirePending(); err != nil {
-				log.Printf("expire pending operations: %v", err)
+				slog.Error("operation expiry reconciliation failed")
 			}
 		}
 	}
@@ -29,34 +29,20 @@ func (s *Store) expiryLoop() {
 
 // All changes of activity and publication state are serialized by Store.mu.
 func (s *Store) touch(user, id string) error {
-	_, e := s.db.Exec("UPDATE operations SET updated_at=? WHERE login=? AND id=? AND status='pending'", s.now().UnixNano(), user, id)
-	return e
+	return s.journal().Touch(user, id, s.now().UnixNano())
 }
 
 func (s *Store) expirePending() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, e := s.db.Query("SELECT login,id FROM operations WHERE status='pending' AND claim='' AND updated_at<=?", s.now().Add(-pendingTTL).UnixNano())
+	now := s.now()
+	due, e := s.journal().Due(now.Add(-pendingTTL).UnixNano(), now.Add(-s.publicationTimeout).UnixNano())
 	if e != nil {
-		return e
-	}
-	// Release the single SQLite connection before reconciliation.
-	type candidate struct{ user, id string }
-	var due []candidate
-	for rows.Next() {
-		var c candidate
-		if e = rows.Scan(&c.user, &c.id); e != nil {
-			rows.Close()
-			return e
-		}
-		due = append(due, c)
-	}
-	if e = rows.Err(); e != nil {
 		return e
 	}
 	var result error
 	for _, c := range due {
-		if _, e = s.lookup(c.user, c.id); e != nil {
+		if _, e = s.lookup(c.User, c.ID); e != nil {
 			result = errors.Join(result, e)
 		}
 	}
@@ -64,8 +50,12 @@ func (s *Store) expirePending() error {
 }
 
 func (s *Store) expire(user string, o fileapi.Operation, claim string) (fileapi.Operation, error) {
+	timeout := pendingTTL
+	if claim != "" {
+		timeout = s.publicationTimeout
+	}
 	key := user + "/" + o.ID
-	if o.Status != fileapi.Pending || claim != "" || len(s.active[key]) != 0 || len(s.downloads[key]) != 0 || o.UpdatedAt > s.now().Add(-pendingTTL).UnixNano() {
+	if o.Status != fileapi.Pending || len(s.active[key]) != 0 || len(s.downloads[key]) != 0 || o.UpdatedAt > s.now().Add(-timeout).UnixNano() {
 		return o, nil
 	}
 	// A link may have succeeded before SQLite committed the upload.
@@ -75,18 +65,19 @@ func (s *Store) expire(user string, o fileapi.Operation, claim string) (fileapi.
 		}
 	}
 	now := s.now().UnixNano()
-	res, e := s.db.Exec("UPDATE operations SET status='expired',updated_at=? WHERE login=? AND id=? AND status='pending' AND claim=''", now, user, o.ID)
+	status := fileapi.Expired
+	if claim != "" {
+		status = fileapi.PublicationUnknown
+	}
+	changed, e := s.journal().UpdatePending(user, o.ID, status, now, false)
 	if e != nil {
 		return o, e
 	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return o, e
-	}
-	if n == 0 {
+	if !changed {
 		return s.lookup(user, o.ID)
 	}
-	o.Status = fileapi.Expired
+	s.transition(o.ID, status)
+	o.Status = status
 	o.UpdatedAt = now
 	return o, nil
 }

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"coursework/internal/filecrypt"
 	"coursework/internal/fileserver"
@@ -27,8 +28,12 @@ type downloadCase struct {
 }
 
 func setupDownload(t *testing.T) *downloadCase {
+	return setupDownloadWithTimeout(t, filestore.DefaultPublicationTimeout)
+}
+
+func setupDownloadWithTimeout(t *testing.T, timeout time.Duration) *downloadCase {
 	c := isolated(t)
-	s, e := filestore.Open(t.TempDir())
+	s, e := filestore.OpenWithPublicationTimeout(t.TempDir(), timeout)
 	check(t, e)
 	t.Cleanup(func() { s.Close() })
 	check(t, s.SaveAccount("u", make([]byte, 48)))
@@ -150,9 +155,13 @@ func TestDownloadResumeAfterLogin(t *testing.T) {
 	}
 }
 func TestDownloadPublicationRecovery(t *testing.T) {
-	for _, mode := range []string{"before-ack", "lost-reply", "collision", "link-crash"} {
+	for _, mode := range []string{"before-ack", "lost-reply", "collision", "link-crash", "late-ack"} {
 		t.Run(mode, func(t *testing.T) {
-			d := setupDownload(t)
+			timeout := filestore.DefaultPublicationTimeout
+			if mode == "late-ack" {
+				timeout = time.Nanosecond
+			}
+			d := setupDownloadWithTimeout(t, timeout)
 			gets := 0
 			d.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				if r.Method == "GET" && r.Header.Get("Operation-ID") != "" {
@@ -177,6 +186,8 @@ func TestDownloadPublicationRecovery(t *testing.T) {
 			status := "pending"
 			if mode == "lost-reply" {
 				status = "completed"
+			} else if mode == "late-ack" {
+				status = "publication_unknown"
 			}
 			id := d.state(t, status)
 			if gets != 1 {

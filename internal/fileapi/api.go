@@ -39,6 +39,8 @@ const (
 	Cancelled = "cancelled"
 )
 
+const PublicationUnknown = "publication_unknown"
+
 type Operation struct {
 	CreatedAt int64  `json:"created_at_ns,omitempty"`
 	UpdatedAt int64  `json:"updated_at_ns,omitempty"`

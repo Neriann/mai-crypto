@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,16 +23,27 @@ func main() {
 	cert := flag.String("tls-cert", "", "TLS certificate")
 	key := flag.String("tls-key", "", "TLS private key")
 	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "maximum wait for pending transfers and active HTTP requests on shutdown")
+	publicationTimeout := flag.Duration("publication-timeout", filestore.DefaultPublicationTimeout, "time to wait for download publication confirmation")
+	logLevel := flag.String("log-level", "INFO", "minimum server log level: DEBUG, INFO, WARN or ERROR")
 	flag.Parse()
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
+		log.Fatal(err)
+	}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	if *publicationTimeout <= 0 {
+		log.Fatal("-publication-timeout must be positive")
+	}
 	if *timeout <= 0 {
 		log.Fatal("-shutdown-timeout must be positive")
 	}
 	if (*cert == "") != (*key == "") {
 		log.Fatal("provide both -tls-cert and -tls-key")
 	}
-	store, err := filestore.Open(*directory)
+	store, err := filestore.OpenWithPublicationTimeout(*directory, *publicationTimeout)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("server startup failed", "error", fmt.Sprintf("%T", err))
+		os.Exit(1)
 	}
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -40,7 +52,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
 		ReadTimeout: 30 * time.Minute, WriteTimeout: 31 * time.Minute,
 	}
-	log.Printf("listening on %s", *address)
+	slog.Info("server starting", "address", *address)
 	served := make(chan error, 1)
 	go func() {
 		if *cert != "" {
@@ -52,8 +64,10 @@ func main() {
 	err = waitForShutdown(server, store.Drain, served, signals, *timeout)
 	signal.Stop(signals)
 	if err = errors.Join(err, store.Close()); err != nil {
-		log.Fatal(err)
+		slog.Error("server stopped with an error", "error", fmt.Sprintf("%T", err))
+		os.Exit(1)
 	}
+	slog.Info("server stopped")
 }
 
 func waitForShutdown(server *http.Server, drain func(context.Context) error, served <-chan error, signals <-chan os.Signal, timeout time.Duration) error {
@@ -61,7 +75,7 @@ func waitForShutdown(server *http.Server, drain func(context.Context) error, ser
 	case err := <-served:
 		return err
 	case sig := <-signals:
-		log.Printf("received %s, waiting up to %s for pending transfers and active requests", sig, timeout)
+		slog.Info("server draining", "signal", sig.String(), "timeout", timeout)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -84,7 +98,7 @@ func waitForShutdown(server *http.Server, drain func(context.Context) error, ser
 		err = fmt.Errorf("received second signal (%s)", sig)
 	}
 	if err != nil {
-		log.Printf("forcing shutdown: %v", err)
+		slog.Warn("forcing shutdown", "error", err.Error())
 		err = errors.Join(err, server.Close())
 	}
 	if serveErr := <-served; !errors.Is(serveErr, http.ErrServerClosed) {

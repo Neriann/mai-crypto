@@ -11,11 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"coursework/internal/server/repository/sqlite"
+	"coursework/internal/server/storage"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -42,12 +46,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) syncDir(dir string) error {
-	f, e := s.root.Open(dir)
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	return f.Sync()
+	return storage.SyncDirectory(s.root, dir)
 }
 func (s *Store) checkFreshLayout() error {
 	if _, err := s.root.Lstat("accounts"); err == nil {
@@ -103,15 +102,17 @@ func (s *Store) init(dir string) error {
 	}
 	// Operation history is retained. SQLite assigns each new row a higher
 	// rowid, even when the wall clock moves backwards.
-	if err = s.db.QueryRow("SELECT COALESCE(MAX(rowid),0) FROM operations").Scan(&s.startupRowID); err != nil {
+	if s.startupRowID, err = s.journal().LatestRowID(); err != nil {
 		return err
 	}
 	if err = s.root.MkdirAll("files", 0700); err != nil {
 		return err
 	}
 	if err = s.recoverFiles(); err != nil {
+		slog.Error("file recovery failed")
 		return err
 	}
+	slog.Info("file recovery finished")
 	if err = s.expirePending(); err != nil {
 		return err
 	}
@@ -127,15 +128,16 @@ func (s *Store) init(dir string) error {
 			case <-s.stop:
 				return
 			case <-tick.C:
-				_ = s.purge()
+				if err := s.purge(); err != nil {
+					slog.Error("SQLite session cleanup failed")
+				}
 			}
 		}
 	})
 	return nil
 }
 func (s *Store) purge() error {
-	_, err := s.db.Exec("UPDATE refresh_tokens SET pair=NULL WHERE pair IS NOT NULL AND until_ns<=?", time.Now().UnixNano())
-	return err
+	return s.sessions().Purge(time.Now().UnixNano())
 }
 func (s *Store) initSchema() error {
 	tx, err := s.db.Begin()
@@ -215,23 +217,11 @@ func (s *Store) SaveAccount(login string, data []byte) error {
 	if !ValidLogin(login) {
 		return ErrName
 	}
-	res, err := s.db.Exec("INSERT INTO users VALUES(?,?) ON CONFLICT(login) DO NOTHING", login, data)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrConflict
-	}
-	return nil
+	return (sqlite.Accounts{DB: s.db}).Insert(login, data)
 }
 func (s *Store) Account(login string) ([]byte, error) {
 	if !ValidLogin(login) {
 		return nil, ErrName
 	}
-	var data []byte
-	err := s.db.QueryRow("SELECT record FROM users WHERE login=?", login).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fs.ErrNotExist
-	}
-	return data, err
+	return (sqlite.Accounts{DB: s.db}).Record(login)
 }
