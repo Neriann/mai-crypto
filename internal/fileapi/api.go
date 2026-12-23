@@ -5,6 +5,8 @@ const (
 	Login          = "/v1/login"
 	Logout         = "/v1/logout"
 	Files          = "/v1/files"
+	Refresh        = "/v1/refresh"
+	Operations     = "/v1/operations"
 	MaxCredentials = 4096
 )
 
@@ -29,14 +31,12 @@ type File struct {
 }
 
 const (
-	Refresh    = "/v1/refresh"
-	Operations = "/v1/operations"
-	Upload     = "upload"
-	Download   = "download"
-	Expired    = "expired"
-	Pending    = "pending"
-	Completed  = "completed"
-	Cancelled  = "cancelled"
+	Upload    = "upload"
+	Download  = "download"
+	Expired   = "expired"
+	Pending   = "pending"
+	Completed = "completed"
+	Cancelled = "cancelled"
 )
 
 type Operation struct {
