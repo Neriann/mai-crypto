@@ -21,7 +21,7 @@ func (s *Store) expiryLoop() {
 			return
 		case <-tick.C:
 			if err := s.expirePending(); err != nil {
-				slog.Error("operation expiry reconciliation failed")
+				slog.Error("operation expiry reconciliation failed", LogErrorAttrs(err)...)
 			}
 		}
 	}

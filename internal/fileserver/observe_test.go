@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"coursework/internal/fileapi"
@@ -43,5 +45,24 @@ func TestRequestLogsExcludeSecrets(t *testing.T) {
 		if strings.Contains(output.String(), secret) {
 			t.Fatal("request data leaked into log")
 		}
+	}
+}
+
+func TestStorageErrorLogSanitizesPath(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	defer slog.SetDefault(previous)
+
+	w := httptest.NewRecorder()
+	w.Header().Set("X-Request-ID", "request-test")
+	storeError(w, &os.PathError{Op: "open", Path: "/private/secret-file", Err: syscall.ENOSPC})
+	var event map[string]any
+	if err := json.Unmarshal(output.Bytes(), &event); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusInternalServerError || event["errno"] != float64(syscall.ENOSPC) ||
+		event["request_id"] != "request-test" || strings.Contains(output.String(), "secret-file") {
+		t.Fatal(event)
 	}
 }

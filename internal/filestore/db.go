@@ -64,19 +64,27 @@ func (s *Store) checkFreshLayout() error {
 	return nil
 }
 
-func (s *Store) init(dir string) error {
-	var err error
+func (s *Store) init(dir string) (err error) {
+	stage := "open storage lock"
+	defer func() {
+		if err != nil {
+			err = &startupError{stage: stage, cause: err}
+		}
+	}()
 	s.lock, err = s.root.OpenFile(".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
+	stage = "acquire storage lock"
 	if err = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return err
 	}
+	stage = "resolve storage directory"
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
+	stage = "check storage layout"
 	if _, err = s.root.Lstat("state.db"); errors.Is(err, fs.ErrNotExist) {
 		if err = s.checkFreshLayout(); err != nil {
 			return err
@@ -84,6 +92,7 @@ func (s *Store) init(dir string) error {
 	} else if err != nil {
 		return err
 	}
+	stage = "open database file"
 	dbFile, err := s.root.OpenFile("state.db", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
@@ -92,31 +101,37 @@ func (s *Store) init(dir string) error {
 		return err
 	}
 	u := url.URL{Scheme: "file", Path: filepath.Join(abs, "state.db")}
+	stage = "configure SQLite"
 	s.db, err = sql.Open("sqlite3", u.String()+"?_foreign_keys=on&_synchronous=FULL&_secure_delete=on&_txlock=immediate")
 	if err != nil {
 		return err
 	}
 	s.db.SetMaxOpenConns(1)
+	stage = "validate database schema and rotation key"
 	if err = s.initSchema(); err != nil {
 		return err
 	}
 	// Operation history is retained. SQLite assigns each new row a higher
 	// rowid, even when the wall clock moves backwards.
+	stage = "read operation journal"
 	if s.startupRowID, err = s.journal().LatestRowID(); err != nil {
 		return err
 	}
+	stage = "prepare file directory"
 	if err = s.root.MkdirAll("files", 0700); err != nil {
 		return err
 	}
+	stage = "recover files"
 	if err = s.recoverFiles(); err != nil {
-		slog.Error("file recovery failed")
 		return err
 	}
 	slog.Info("file recovery finished")
+	stage = "reconcile pending operations"
 	if err = s.expirePending(); err != nil {
 		return err
 	}
 	s.wg.Go(s.expiryLoop)
+	stage = "clean up sessions"
 	if err = s.purge(); err != nil {
 		return err
 	}
@@ -129,7 +144,7 @@ func (s *Store) init(dir string) error {
 				return
 			case <-tick.C:
 				if err := s.purge(); err != nil {
-					slog.Error("SQLite session cleanup failed")
+					slog.Error("SQLite session cleanup failed", LogErrorAttrs(err)...)
 				}
 			}
 		}

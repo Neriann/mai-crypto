@@ -3,7 +3,6 @@ package fileserver
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -145,7 +144,7 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, filestore.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
 	default:
-		slog.Error("storage operation failed", "request_id", w.Header().Get("X-Request-ID"), "error", fmt.Sprintf("%T", err))
+		slog.Error("storage operation failed", append([]any{"request_id", w.Header().Get("X-Request-ID")}, filestore.LogErrorAttrs(err)...)...)
 		fail(w, http.StatusInternalServerError, "storage error")
 	}
 }

@@ -61,11 +61,11 @@ func OpenWithPublicationTimeout(directory string, timeout time.Duration) (*Store
 		return nil, errors.New("publication timeout must be positive")
 	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
-		return nil, err
+		return nil, &startupError{stage: "prepare storage directory", cause: err}
 	}
 	root, err := os.OpenRoot(directory)
 	if err != nil {
-		return nil, err
+		return nil, &startupError{stage: "open storage directory", cause: err}
 	}
 	s := &Store{root: root, publicationTimeout: timeout, now: time.Now, downloads: make(map[string]map[*os.File]bool), active: make(map[string]map[string]*atomic.Bool), stop: make(chan struct{})}
 	if err := s.init(directory); err != nil {

@@ -42,7 +42,7 @@ func main() {
 	}
 	store, err := filestore.OpenWithPublicationTimeout(*directory, *publicationTimeout)
 	if err != nil {
-		slog.Error("server startup failed", "error", fmt.Sprintf("%T", err))
+		slog.Error("server startup failed", filestore.LogErrorAttrs(err)...)
 		os.Exit(1)
 	}
 	signals := make(chan os.Signal, 2)
@@ -64,7 +64,7 @@ func main() {
 	err = waitForShutdown(server, store.Drain, served, signals, *timeout)
 	signal.Stop(signals)
 	if err = errors.Join(err, store.Close()); err != nil {
-		slog.Error("server stopped with an error", "error", fmt.Sprintf("%T", err))
+		slog.Error("server stopped with an error", filestore.LogErrorAttrs(err)...)
 		os.Exit(1)
 	}
 	slog.Info("server stopped")
@@ -98,7 +98,7 @@ func waitForShutdown(server *http.Server, drain func(context.Context) error, ser
 		err = fmt.Errorf("received second signal (%s)", sig)
 	}
 	if err != nil {
-		slog.Warn("forcing shutdown", "error", err.Error())
+		slog.Warn("forcing shutdown", filestore.LogErrorAttrs(err)...)
 		err = errors.Join(err, server.Close())
 	}
 	if serveErr := <-served; !errors.Is(serveErr, http.ErrServerClosed) {
