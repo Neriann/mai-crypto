@@ -165,7 +165,7 @@ func TestTerminalTransfers(t *testing.T) {
 				io.WriteString(w, `{"token":"token"}`)
 				return
 			}
-			if r.URL.Path == "/v1/logout" || r.URL.Path == "/v1/operations" {
+			if r.URL.Path == "/v1/logout" || r.URL.Path == "/v1/operations" || r.URL.Path == "/v1/account-key/init" {
 				w.WriteHeader(204)
 				return
 			}

@@ -38,6 +38,14 @@ type KeyStatus struct {
 }
 
 func (c *Client) keyRequest(ctx context.Context, token, method, route string, msg *fileapi.KeyMessage, status int, out any) error {
+	var body any
+	if msg != nil {
+		body = msg
+	}
+	return c.keyJSONRequest(ctx, token, method, fileapi.KeyExchanges+route, body, status, out)
+}
+
+func (c *Client) keyJSONRequest(ctx context.Context, token, method, route string, msg any, status int, out any) error {
 	var body []byte
 	if msg != nil {
 		var err error
@@ -48,7 +56,7 @@ func (c *Client) keyRequest(ctx context.Context, token, method, route string, ms
 	}
 	// The same serialized request is reused after an ambiguous failure.
 	run := func() error {
-		b, err := c.request(ctx, method, fileapi.KeyExchanges+route, token, "application/json", body, status)
+		b, err := c.request(ctx, method, route, token, "application/json", body, status)
 		if err != nil || out == nil {
 			return err
 		}
@@ -351,7 +359,7 @@ func (c *Client) receiveAccountKey(ctx context.Context, token, id string, x *loc
 			return c.abortKeySync(token, id, x, errors.New("проверка зашифрованного ключа аккаунта не прошла"))
 		}
 		defer clear(key)
-		if err := c.saveReceivedKey(ctx, token, key); err != nil {
+		if err := c.saveAccountKey(ctx, token, key); err != nil {
 			return err
 		}
 		x.saved = true
@@ -364,7 +372,7 @@ func (c *Client) receiveAccountKey(ctx context.Context, token, id string, x *loc
 	return nil
 }
 
-func (c *Client) saveReceivedKey(ctx context.Context, token string, key []byte) error {
+func (c *Client) saveAccountKey(ctx context.Context, token string, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {

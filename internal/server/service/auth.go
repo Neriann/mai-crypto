@@ -25,7 +25,12 @@ type Auth struct{ store authData }
 
 func NewAuth(store authData) Auth { return Auth{store: store} }
 
-const PasswordSaltSize = 16
+const (
+	PasswordSaltSize   = 16
+	passwordRecordSize = PasswordSaltSize + sha256.Size
+	accountKeyIDSize   = fileapi.AccountKeyInitIDSize
+	accountRecordSize  = passwordRecordSize + accountKeyIDSize
+)
 
 func passwordHash(password string, salt []byte) []byte {
 	hash, err := pbkdf2.Key(sha256.New, password, salt, 600_000, sha256.Size)
@@ -36,9 +41,10 @@ func passwordHash(password string, salt []byte) []byte {
 }
 
 func (a Auth) Register(login, password string) error {
-	record := make([]byte, PasswordSaltSize, PasswordSaltSize+sha256.Size)
-	rand.Read(record)
-	record = append(record, passwordHash(password, record)...)
+	record := make([]byte, accountRecordSize)
+	salt := record[:PasswordSaltSize]
+	rand.Read(salt)
+	copy(record[PasswordSaltSize:passwordRecordSize], passwordHash(password, salt))
 	return a.store.SaveAccount(login, record)
 }
 
@@ -46,14 +52,14 @@ func (a Auth) Authenticate(login, password string) (fileapi.Session, error) {
 	record, err := a.store.Account(login)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		record = make([]byte, PasswordSaltSize+sha256.Size)
+		record = make([]byte, passwordRecordSize)
 	case err != nil:
 		return fileapi.Session{}, err
-	case len(record) != PasswordSaltSize+sha256.Size:
+	case len(record) != passwordRecordSize && len(record) != accountRecordSize:
 		return fileapi.Session{}, errors.New("invalid account record")
 	}
 	hash := passwordHash(password, record[:PasswordSaltSize])
-	if subtle.ConstantTimeCompare(hash, record[PasswordSaltSize:]) != 1 || err != nil {
+	if subtle.ConstantTimeCompare(hash, record[PasswordSaltSize:passwordRecordSize]) != 1 || err != nil {
 		return fileapi.Session{}, domain.ErrCredentials
 	}
 	return a.store.Issue(login, "")

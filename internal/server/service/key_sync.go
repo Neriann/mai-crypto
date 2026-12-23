@@ -18,7 +18,54 @@ import (
 
 type KeySyncService struct{ Repository sqlite.KeySyncRepository }
 
-var ErrKeyMessage = errors.New("invalid key exchange message")
+var (
+	ErrKeyMessage       = errors.New("invalid key exchange message")
+	ErrLegacyAccountKey = errors.New("unknown initialization state for legacy account")
+)
+
+func (s KeySyncService) InitAccountKey(access, id string) error {
+	if !validation.ValidID(id) {
+		return ErrKeyMessage
+	}
+	claim, err := hex.DecodeString(id)
+	var empty [accountKeyIDSize]byte
+	if err != nil || bytes.Equal(claim, empty[:]) {
+		return ErrKeyMessage
+	}
+
+	tx, err := s.Repository.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	login, _, err := tx.Authenticate(digest(access), time.Now().UnixNano())
+	if err != nil {
+		return sessionError(err)
+	}
+	record, err := tx.AccountRecord(login)
+	if err != nil {
+		return err
+	}
+	if len(record) == passwordRecordSize {
+		return ErrLegacyAccountKey
+	}
+	if len(record) != accountRecordSize {
+		return errors.New("invalid account record")
+	}
+
+	stored := record[passwordRecordSize:]
+	if bytes.Equal(stored, claim) {
+		return nil
+	}
+	if !bytes.Equal(stored, empty[:]) {
+		return domain.ErrConflict
+	}
+	copy(stored, claim)
+	if err := tx.SetAccountRecord(login, record); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 func (s KeySyncService) Expire() error {
 	ids, err := s.Repository.Expire(time.Now().UnixNano())

@@ -17,6 +17,7 @@ import (
 	"coursework/internal/fileapi"
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
+	"coursework/internal/server/service"
 )
 
 func TestAccountKeySyncAndFileTransfer(t *testing.T) {
@@ -51,18 +52,24 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 		})
 		return c, pair.Token
 	}
-	check(t, store.SaveAccount("alice", make([]byte, 48)))
+	check(t, service.NewAuth(store).Register("alice", "test-password"))
 	check(t, store.SaveAccount("bob", make([]byte, 48)))
 	a, ta := connect(filepath.Join(t.TempDir(), "a"), "alice")
 	b, tb := connect(filepath.Join(t.TempDir(), "b"), "alice")
 	outsider, foreign := connect(filepath.Join(t.TempDir(), "foreign"), "bob")
 	unbound, third := connect(filepath.Join(t.TempDir(), "third"), "alice")
-	check(t, a.InitAccountKey(ta))
+	check(t, a.InitAccountKey(ctx, ta))
 	key, err := a.accountKey(ta)
 	check(t, err)
 	defer clear(key)
-	if err := a.InitAccountKey(ta); err == nil {
+	if err := a.InitAccountKey(ctx, ta); err == nil {
 		t.Fatal("overwrote the existing key")
+	}
+	if err := b.InitAccountKey(ctx, tb); !errors.Is(err, ErrAccountKeyExists) {
+		t.Fatalf("second client should sync the first key: %v", err)
+	}
+	if err := b.AccountKeyStatus(tb); !errors.Is(err, ErrAccountKeyMissing) {
+		t.Fatalf("second client unexpectedly saved a key: %v", err)
 	}
 	work := t.TempDir()
 	source := filepath.Join(work, "source")
@@ -176,7 +183,7 @@ func TestKeySyncMismatchAndCancellation(t *testing.T) {
 	store, err := filestore.Open(t.TempDir())
 	check(t, err)
 	defer store.Close()
-	check(t, store.SaveAccount("u", make([]byte, 48)))
+	check(t, service.NewAuth(store).Register("u", "test-password"))
 	h := fileserver.New(store)
 	connect := func() (*Client, string) {
 		c := isolated(t)
@@ -194,7 +201,7 @@ func TestKeySyncMismatchAndCancellation(t *testing.T) {
 	ctx := t.Context()
 	a, ta := connect()
 	b, tb := connect()
-	check(t, a.InitAccountKey(ta))
+	check(t, a.InitAccountKey(ctx, ta))
 	request, err := b.StartKeySync(ctx, tb)
 	check(t, err)
 	id := request.ID
@@ -229,5 +236,153 @@ func TestKeySyncMismatchAndCancellation(t *testing.T) {
 	check(t, err)
 	if wire.Status != fileapi.KeyCancelled {
 		t.Fatal("cancel did not persist")
+	}
+}
+
+func TestAccountKeyInitializationIsAtomic(t *testing.T) {
+	store, err := filestore.Open(t.TempDir())
+	check(t, err)
+	defer store.Close()
+	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	h := fileserver.New(store)
+	a, ta := initializationClient(t, store, h, "alice")
+	b, tb := initializationClient(t, store, h, "alice")
+
+	start := make(chan struct{})
+	result := make(chan error, 2)
+	init := func(client *Client, token string) {
+		<-start
+		result <- client.InitAccountKey(t.Context(), token)
+	}
+	go init(a, ta)
+	go init(b, tb)
+	close(start)
+	var succeeded, rejected int
+	for range 2 {
+		switch err := <-result; {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, ErrAccountKeyExists):
+			rejected++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if succeeded != 1 || rejected != 1 {
+		t.Fatalf("got %d successful initializations and %d conflicts", succeeded, rejected)
+	}
+	for i, client := range []*Client{a, b} {
+		token := []string{ta, tb}[i]
+		login, err := client.keyLogin(token)
+		check(t, err)
+		pending := (KeyStorage{client.state}).path(client.base, login) + ".pending"
+		if _, err := os.Stat(pending); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected staged candidate after a definitive result: %v", err)
+		}
+	}
+}
+
+func TestAccountKeyInitializationRecoversLostReply(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := filestore.Open(dir)
+	check(t, err)
+	t.Cleanup(func() { store.Close() })
+	check(t, service.NewAuth(store).Register("alice", "test-password"))
+	h := fileserver.New(store)
+	a, token := initializationClient(t, store, h, "alice")
+	forward := a.http.Transport
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	a.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		resp, err := forward.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("unexpected initialization status %d", resp.StatusCode)
+		}
+		cancel()
+		return nil, io.ErrUnexpectedEOF
+	})
+	if err := a.InitAccountKey(attempt, token); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected lost reply: %v", err)
+	}
+	if err := a.AccountKeyStatus(token); !errors.Is(err, ErrAccountKeyMissing) {
+		t.Fatalf("unconfirmed key was published: %v", err)
+	}
+	pending := (KeyStorage{a.state}).path(a.base, "alice") + ".pending"
+	candidate, err := readPrivateKey(pending, fileapi.AccountKeyInitIDSize+fileapi.AccountKeySize)
+	check(t, err)
+	defer clear(candidate)
+	check(t, store.Close())
+	store, err = filestore.Open(dir)
+	check(t, err)
+	h = fileserver.New(store)
+
+	b, otherToken := initializationClient(t, store, h, "alice")
+	if err := b.InitAccountKey(ctx, otherToken); !errors.Is(err, ErrAccountKeyExists) {
+		t.Fatalf("another client bypassed the recorded initialization: %v", err)
+	}
+	t.Setenv("MAI_STATE", a.state)
+	restarted, err := New(a.base)
+	check(t, err)
+	restarted.http.Transport = keyInitTransport(h)
+	newToken, err := restarted.Login(ctx, "alice", "test-password")
+	check(t, err)
+	check(t, restarted.InitAccountKey(ctx, newToken))
+	key, err := restarted.accountKey(newToken)
+	check(t, err)
+	defer clear(key)
+	if !bytes.Equal(key, candidate[fileapi.AccountKeyInitIDSize:]) {
+		t.Fatal("retry replaced the original candidate")
+	}
+	if _, err := os.Stat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged candidate survived successful recovery: %v", err)
+	}
+}
+
+func TestLegacyAccountCannotInitializeAnotherKey(t *testing.T) {
+	store, err := filestore.Open(t.TempDir())
+	check(t, err)
+	defer store.Close()
+	check(t, service.NewAuth(store).Register("new-account", "test-password"))
+	record, err := store.Account("new-account")
+	check(t, err)
+	check(t, store.SaveAccount("legacy", record[:len(record)-fileapi.AccountKeyInitIDSize]))
+	h := fileserver.New(store)
+	c := isolated(t)
+	c.http.Transport = keyInitTransport(h)
+	token, err := c.Login(t.Context(), "legacy", "test-password")
+	check(t, err)
+	var response *ResponseError
+	if err := c.InitAccountKey(t.Context(), token); !errors.As(err, &response) || response.Status != http.StatusPreconditionFailed {
+		t.Fatalf("legacy account could initialize a new key: %v", err)
+	}
+	if err := c.AccountKeyStatus(token); !errors.Is(err, ErrAccountKeyMissing) {
+		t.Fatalf("legacy account has a new local key: %v", err)
+	}
+	if _, err := c.StartKeySync(t.Context(), token); err != nil {
+		t.Fatalf("legacy account should still be able to request synchronization: %v", err)
+	}
+	t.Cleanup(func() { c.forget(token) })
+}
+
+func initializationClient(t *testing.T, store *filestore.Store, h http.Handler, login string) (*Client, string) {
+	t.Helper()
+	c := isolated(t)
+	c.http.Transport = keyInitTransport(h)
+	pair, err := store.Issue(login, "")
+	check(t, err)
+	c.saveSession(login, pair)
+	return c, pair.Token
+}
+
+func keyInitTransport(h http.Handler) transport {
+	return func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec.Result(), nil
 	}
 }

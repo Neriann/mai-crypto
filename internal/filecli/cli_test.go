@@ -122,7 +122,7 @@ func TestConsoleWaitAllowsConcurrentCommands(t *testing.T) {
 		switch {
 		case r.URL.Path == "/v1/login":
 			w.Write([]byte(`{"token":"test-token"}`))
-		case r.Method == "POST" && r.URL.Path == "/v1/operations":
+		case r.Method == "POST" && (r.URL.Path == "/v1/operations" || r.URL.Path == "/v1/account-key/init"):
 			w.WriteHeader(204)
 		case r.Method == http.MethodHead:
 			w.WriteHeader(http.StatusNotFound)
@@ -353,7 +353,7 @@ func TestLogoutUploadOrder(t *testing.T) {
 			events := make(chan string, 5)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == "POST" && r.URL.Path == "/v1/operations":
+				case r.Method == "POST" && (r.URL.Path == "/v1/operations" || r.URL.Path == "/v1/account-key/init"):
 					w.WriteHeader(204)
 				case r.URL.Path == "/v1/operations":
 					io.WriteString(w, "[]")

@@ -16,6 +16,7 @@ import (
 type KeySyncHandler struct{ Service service.KeySyncService }
 
 func (h KeySyncHandler) routes(mux *http.ServeMux) {
+	mux.HandleFunc("POST "+fileapi.AccountKeyInit, h.initAccountKey)
 	mux.HandleFunc("POST "+fileapi.KeyExchanges, h.handle("create"))
 	mux.HandleFunc("GET "+fileapi.KeyExchanges, h.handle("list"))
 	mux.HandleFunc("GET "+fileapi.KeyExchanges+"/{id}", h.handle("get"))
@@ -76,5 +77,32 @@ func (h KeySyncHandler) handle(action string) http.HandlerFunc {
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
+	}
+}
+
+func (h KeySyncHandler) initAccountKey(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var input fileapi.AccountKeyInitialization
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+		fail(w, http.StatusBadRequest, "invalid account key initialization request")
+		return
+	}
+	switch err := h.Service.InitAccountKey(bearer(r), input.ID); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, domain.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		fail(w, http.StatusUnauthorized, "authorization required")
+	case errors.Is(err, service.ErrKeyMessage):
+		fail(w, http.StatusBadRequest, "invalid account key initialization ID")
+	case errors.Is(err, domain.ErrConflict):
+		fail(w, http.StatusConflict, "ключ аккаунта уже существует. Выполните key-sync")
+	case errors.Is(err, service.ErrLegacyAccountKey):
+		fail(w, http.StatusPreconditionFailed, "состояние ключа прежней учётной записи неизвестно. Выполните key-sync с клиента, где есть ключ")
+	default:
+		slog.ErrorContext(r.Context(), "account key initialization failed")
+		fail(w, http.StatusInternalServerError, "account key initialization failed")
 	}
 }

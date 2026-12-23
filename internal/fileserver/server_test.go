@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"coursework/internal/fileapi"
 	"coursework/internal/fileclient"
 	"coursework/internal/filecrypt"
 	"coursework/internal/filestore"
@@ -91,7 +92,7 @@ func TestAccountAndFileLifecycle(t *testing.T) {
 	status(t, err, http.StatusUnauthorized)
 
 	record, err := store.Account("alice")
-	if err != nil || len(record) != service.PasswordSaltSize+sha256.Size || bytes.Contains(record, []byte(password)) {
+	if err != nil || len(record) != service.PasswordSaltSize+sha256.Size+fileapi.AccountKeyInitIDSize || bytes.Contains(record, []byte(password)) {
 		t.Fatalf("invalid account record: %x, %v", record, err)
 	}
 	other, err := store.Account("bob")

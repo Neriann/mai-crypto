@@ -30,3 +30,15 @@ func (r Accounts) Record(login string) ([]byte, error) {
 	}
 	return record, err
 }
+
+// The enclosing transaction serializes account-key initialization.
+func (tx KeySyncTx) AccountRecord(login string) ([]byte, error) {
+	var record []byte
+	err := tx.QueryRow("SELECT record FROM users WHERE login=?", login).Scan(&record)
+	return record, err
+}
+
+func (tx KeySyncTx) SetAccountRecord(login string, record []byte) error {
+	_, err := tx.Exec("UPDATE users SET record=? WHERE login=?", record, login)
+	return err
+}

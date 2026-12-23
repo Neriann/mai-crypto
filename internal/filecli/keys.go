@@ -34,7 +34,7 @@ func executeKey(ctx context.Context, c *fileclient.Client, token, command string
 	var err error
 	switch command {
 	case "key-init":
-		return "", c.InitAccountKey(token)
+		return "", c.InitAccountKey(ctx, token)
 	case "key-sync":
 		status, err = c.StartKeySync(ctx, token)
 	case "key-requests":
