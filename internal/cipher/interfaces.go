@@ -14,3 +14,11 @@ type BlockCipher interface {
 	Decrypt(block []byte) ([]byte, error)
 	BlockSize() int
 }
+
+type KeyExpander interface {
+	ExpandKey(key []byte) ([][]byte, error)
+}
+
+type RoundTransformer interface {
+	Apply(half, roundKey []byte) ([]byte, error)
+}
