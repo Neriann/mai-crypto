@@ -1,0 +1,8 @@
+# Include only inputs used to build the server.
+**
+!go.mod
+!go.sum
+!cmd/server/main.go
+!internal/**/*.go
+!internal/filestore/init.sql
+**/*_test.go

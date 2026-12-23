@@ -1,6 +1,21 @@
 services:
+  backend:
+    build: .
+    environment:
+      DATABASE_URL: ${DATABASE_URL_DOCKER:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
+    volumes:
+      - server_data:/data
+    restart: unless-stopped
+    stop_grace_period: ${BACKEND_STOP_GRACE_PERIOD:-45s}
+
   postgres:
     image: postgres:18.6
+    restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-coursework}
       POSTGRES_USER: ${POSTGRES_USER:-coursework}
@@ -17,3 +32,4 @@ services:
 
 volumes:
   postgres_data:
+  server_data:

@@ -8,34 +8,146 @@ Go 1.27.1, Linux и PostgreSQL 18. Для подключения сервер и
 В [решениях по асинхронным операциям](docs/operation-decisions.md) описаны
 восстановление после сбоев, идемпотентность, выход и ротация токенов.
 
-## Запуск
+## Запуск через Docker Compose
 
-Скопируйте пример конфигурации. Укажите локальный пароль в `POSTGRES_PASSWORD`
-и подставьте его в обе строки подключения. Если пароль содержит
-специальные символы URI, закодируйте их в строках подключения.
+Если backend уже работает на хосте с вашими данными, сначала выполните
+[перенос каталога в том](#перенос-существующего-каталога-в-том).
+
+1. Скопируйте пример конфигурации, если у вас ещё нет `.env`.
+
+   ```bash
+   cp -n .env.example .env
+   ```
+
+2. Укажите пароль в `POSTGRES_PASSWORD` и подставьте его в строки подключения.
+   Закодируйте специальные символы пароля в URI. Для существующей базы используйте
+   пароль её пользователя. Смена `POSTGRES_PASSWORD` в `.env` действует при
+   инициализации пустого тома.
+
+   | Переменная | Где используется |
+   | --- | --- |
+   | `DATABASE_URL_DOCKER` | Backend в Compose. Адрес PostgreSQL — `postgres:5432`. |
+   | `DATABASE_URL` | Backend на хосте. Адрес PostgreSQL — `127.0.0.1` и порт `POSTGRES_PORT`. |
+   | `TEST_DATABASE_URL` | Интеграционные тесты на хосте. Имя отдельной базы оканчивается на `_test`. |
+
+3. Соберите образ и запустите сервисы.
+
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f backend
+   ```
+
+При первом запуске backend создаёт [схему PostgreSQL](internal/filestore/init.sql)
+после успешной проверки готовности базы. PostgreSQL хранит данные в
+`postgres_data`. Backend хранит файлы, служебные записи и исходный
+`rotation.key` в томе `server_data`, подключённом к `/data`.
+Backend работает с UID и GID `10001`.
+
+По умолчанию API доступен с хоста по адресу `http://127.0.0.1:8080`.
+Чтобы изменить внешний порт, задайте `BACKEND_PORT` в `.env`.
+Запустите CLI или TUI на хосте.
 
 ```bash
-cp .env.example .env
+go run ./cmd/client -server http://127.0.0.1:8080
 ```
 
-Запустите PostgreSQL через Docker Compose и дождитесь статуса `healthy`.
-Передайте `DATABASE_URL` серверу через окружение.
+| Действие | Команда |
+| --- | --- |
+| Посмотреть журналы сервисов | `docker compose logs backend postgres` |
+| Перезапустить backend | `docker compose restart backend` |
+| Пересобрать и пересоздать backend | `docker compose up -d --build --force-recreate backend` |
+| Остановить сервисы, сохранив контейнеры и данные | `docker compose stop` |
+| Удалить контейнеры и сеть, сохранив тома | `docker compose down` |
+
+**Сохранение данных.** Команда `docker compose down -v` удаляет оба тома.
+Для обычной остановки выполните `docker compose stop` или `docker compose down`.
+
+### Перенос существующего каталога в том
+
+Перенос рассчитан на backend, который уже работал с PostgreSQL. Используйте
+ту же базу и схему. Для PostgreSQL из этого Compose сохраните прежний проект
+Compose и его том `postgres_data`. Укажите адрес `postgres:5432` в
+`DATABASE_URL_DOCKER`. Для внешней базы укажите адрес, доступный из контейнера.
+
+1. Остановите backend на хосте. Если контейнер backend уже создан, остановите
+   его командой `docker compose stop backend`. Сделайте резервную копию базы
+   и исходного каталога. Для базы из прежней версии с `state.db` сохраните прежний
+   каталог отдельно. Его перенос требует отдельного импорта в PostgreSQL.
+
+2. Соберите образ. Укажите полный путь к прежнему каталогу `-data` и
+   скопируйте его целиком в пустой том `server_data`. Архивный поток сохраняет
+   жёсткие ссылки, которые сервер использует при восстановлении незавершённых загрузок.
+
+   ```bash
+   docker compose build backend
+   SOURCE=/absolute/path/to/previous/data
+   (
+     set -eo pipefail
+     test -f "$SOURCE/rotation.key"
+     test -d "$SOURCE/files"
+     tar -C "$SOURCE" -cf - . |
+       docker compose run --rm --no-deps -T --user 0:0 --entrypoint /bin/sh backend -ec '
+         if [ -n "$(ls -A /data)" ]; then
+           echo "Том server_data уже содержит данные" >&2
+           exit 1
+         fi
+         tar -xpf - -C /data
+         chown -R 10001:10001 /data
+         chmod 0700 /data
+         chmod 0600 /data/rotation.key
+       '
+   )
+   ```
+
+3. Запустите сервисы. Проверьте запуск backend, совпадение исходного ключа
+   ротации и доступность файлов через прежнюю учётную запись.
+
+   ```bash
+   docker compose up -d
+   docker compose logs backend
+   cmp "$SOURCE/rotation.key" <(docker compose exec -T backend cat /data/rotation.key)
+   ```
+
+### TLS в контейнере
+
+Укажите путь к каталогу TLS в `BACKEND_TLS_DIR`. Убедитесь, что владелец или группа
+процесса в контейнере может читать `server.crt` и `server.key`. Сохраните
+ограниченные права доступа к приватному ключу. Создайте `compose.tls.yml` со
+следующим содержимым.
+
+```yaml
+services:
+  backend:
+    command: ["-addr", "0.0.0.0:8080", "-data", "/data", "-tls-cert", "/tls/server.crt", "-tls-key", "/tls/server.key"]
+    volumes:
+      - type: bind
+        source: ${BACKEND_TLS_DIR:?Set BACKEND_TLS_DIR}
+        target: /tls
+        read_only: true
+        bind:
+          create_host_path: false
+```
 
 ```bash
-docker compose up -d postgres
-docker compose ps postgres
+docker compose -f docker-compose.yml -f compose.tls.yml up -d --build
+```
+
+Подключите клиента по HTTPS с именем хоста из сертификата. Используйте
+тот же набор Compose-файлов при последующем пересоздании контейнера.
+
+### Запуск backend на хосте
+
+Остановите контейнер backend, если он обслуживает ту же схему.
+Запустите только PostgreSQL и передайте серверу `DATABASE_URL` из `.env`.
+
+```bash
+docker compose up -d --wait postgres
 set -a
 source ./.env
 set +a
-go run ./cmd/server
+go run ./cmd/server -data ./data
 ```
-
-PostgreSQL слушает на `127.0.0.1`, а Docker хранит данные в томе `postgres_data`.
-Backend запускается на хосте. При первом запуске сервер создаёт
-[схему PostgreSQL](internal/filestore/init.sql) версии 1 из одного SQL-файла.
-Создайте для перехода пустую схему PostgreSQL и пустой каталог данных,
-например `go run ./cmd/server -data ./data-postgres`. Сохраните прежний
-каталог и файл `state.db` отдельно. Импорт выполняется вручную.
 
 При повторном запуске используйте прежние `DATABASE_URL` и `-data`.
 В каталоге находятся `files/`, `rotation.key` и `.lock`.
@@ -63,8 +175,10 @@ Backend запускается на хосте. При первом запуск
 прекращает ожидание. Затем сервер закрывает приём подключений и ждёт
 завершения активных HTTP-запросов.
 
-На оба этапа отводится в сумме 30 секунд. Изменить лимит можно флагом
-`-shutdown-timeout 2m`. Если клиент отключился, его операция может задержать
+На оба этапа отводится в сумме 30 секунд. Compose посылает `SIGTERM`
+и даёт контейнеру по умолчанию 45 секунд на остановку. При изменении
+`-shutdown-timeout` через `command` задайте больший
+`BACKEND_STOP_GRACE_PERIOD`, оставив время на закрытие ресурсов. Если клиент отключился, его операция может задержать
 остановку до истечения лимита. Повторный сигнал или истечение лимита
 принудительно закрывает соединения, и сервер завершается с ненулевым кодом.
 После перезапуска проверьте прерванные передачи через `operations`.
@@ -357,17 +471,16 @@ HMAC-SHA-256 по заголовку, IV и шифртексту. Ключ HMAC 
 
 ## Демонстрация синхронизации
 
-Используйте запущенный PostgreSQL, пустую схему и новый каталог данных.
-Для первого запуска подойдёт пустая база из Docker Compose. Для повторной
-демонстрации создайте отдельную схему и укажите её в параметре
-`search_path` строки `DATABASE_URL`. Загрузите `.env` в оболочку,
-где запускаете сервер, и создайте исходный файл.
+Запустите сервисы через Docker Compose и подготовьте исходный файл.
+Демонстрация использует отдельную учётную запись, которую создаёт клиент A.
 
 ```bash
+docker compose up -d --build
 DEMO=$(mktemp -d)
-printf '%s\n' 'Secure File Storage demo' > "$DEMO/original.txt"
-printf '%s\n' "$DEMO"
-go run ./cmd/server -addr 127.0.0.1:8080 -data "$DEMO/server"
+printf '%s
+' 'Secure File Storage demo' > "$DEMO/original.txt"
+printf '%s
+' "$DEMO"
 ```
 
 В двух других терминалах установите `DEMO` в значение пути из первой
@@ -422,13 +535,14 @@ go test ./internal/fileclient -run '^TestAccountKeySyncAndFileTransfer$' -v
 
 ## Проверка
 
-Создайте отдельную базу для интеграционных тестов один раз.
+Запустите PostgreSQL через Compose. Создайте отдельную базу для интеграционных тестов один раз.
 Укажите её в `TEST_DATABASE_URL`, как в `.env.example`.
 Имя базы должно оканчиваться на `_test`. Каждый тест создаёт
 собственную схему, использует её при перезапуске и удаляет при завершении.
 Без `TEST_DATABASE_URL` тесты с PostgreSQL пропускаются.
 
 ```bash
+docker compose up -d --wait postgres
 docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" "${POSTGRES_DB}_test"'
 set -a
 source ./.env
