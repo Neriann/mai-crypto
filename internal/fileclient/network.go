@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"time"
 )
 
@@ -144,7 +145,11 @@ func responseError(resp *http.Response) error {
 	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&message) != nil || message.Message == "" {
 		message.Message = resp.Status
 	}
-	return &ResponseError{Status: resp.StatusCode, Message: message.Message}
+	result := &ResponseError{Status: resp.StatusCode, Message: message.Message}
+	if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
+		result.RetryAfter = seconds
+	}
+	return result
 }
 func (c *Client) send(ctx context.Context, method, route, token, kind string, body func() io.Reader, status int, op *fileapi.Operation) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {

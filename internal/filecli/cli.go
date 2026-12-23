@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -360,11 +361,22 @@ func (c *console) launch(command string, run func() error) {
 		if err := run(); errors.Is(err, fileclient.ErrPublicationUnknown) {
 			c.print("%s: предупреждение: %v\n", command, err)
 		} else if err != nil {
-			c.print("%s: %v\n", command, err)
+			c.print("%s: %s\n", command, taskErrorText(command, err))
 		} else if command != "key-confirm" {
 			c.print("%s: готово.\n", command)
 		}
 	})
+}
+
+func taskErrorText(command string, err error) string {
+	var response *fileclient.ResponseError
+	if command == "login" && errors.As(err, &response) && response.Status == http.StatusTooManyRequests {
+		if response.RetryAfter > 0 {
+			return fmt.Sprintf("Слишком много попыток входа. Повторите попытку через %d сек.", response.RetryAfter)
+		}
+		return "Слишком много попыток входа. Повторите попытку позже."
+	}
+	return err.Error()
 }
 
 func waitTasks(tasks []<-chan struct{}) {

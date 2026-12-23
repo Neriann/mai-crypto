@@ -29,8 +29,9 @@ type Client struct {
 }
 
 type ResponseError struct {
-	Status  int
-	Message string
+	Status     int
+	Message    string
+	RetryAfter int // Seconds from a positive Retry-After header.
 }
 
 func (e *ResponseError) Error() string {

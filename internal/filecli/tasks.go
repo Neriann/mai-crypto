@@ -298,7 +298,7 @@ func (u *terminal) finish(r outcome) {
 		}
 	}
 	if r.err != nil && (!errors.Is(r.err, context.Canceled) || errors.Is(r.err, fileclient.ErrKeyCompletionUnconfirmed)) {
-		r.text = strings.TrimSpace(r.text + " " + r.err.Error())
+		r.text = strings.TrimSpace(r.text + " " + taskErrorText(t.command, r.err))
 	}
 	if r.text == "" {
 		r.text = "готово"
