@@ -100,6 +100,13 @@ func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel b
 	}
 	b, e := c.request(ctx, method, route, token, "", nil, 200)
 	if e != nil {
+		var response *ResponseError
+		if cancel && errors.As(e, &response) && response.Status == 409 {
+			current, probe := c.lookupOperation(ctx, token, id, false)
+			if probe == nil && current.Status == fileapi.PublicationUnknown {
+				return current, ErrPublicationUnknown
+			}
+		}
 		return o, e
 	}
 	if e = json.Unmarshal(b, &o); e != nil || o.ID != id {
@@ -107,6 +114,10 @@ func (c *Client) lookupOperation(ctx context.Context, token, id string, cancel b
 	}
 	switch o.Status {
 	case fileapi.Completed, fileapi.Cancelled, fileapi.Expired:
+	case fileapi.PublicationUnknown:
+		if cancel {
+			return o, ErrPublicationUnknown
+		}
 	case fileapi.Pending:
 		if cancel {
 			return o, errors.New("cancellation not confirmed")
@@ -269,8 +280,13 @@ func (c *Client) Resume(ctx context.Context, token, id string, key ...[]byte) (e
 	}
 	b, e := os.ReadFile(filepath.Join(c.folder(token), id))
 	if os.IsNotExist(e) {
-		if remote, probe := c.Operation(ctx, token, id, false); probe == nil && remote.Status == fileapi.Expired {
-			return ErrExpired
+		if remote, probe := c.Operation(ctx, token, id, false); probe == nil {
+			switch remote.Status {
+			case fileapi.Expired:
+				return ErrExpired
+			case fileapi.PublicationUnknown:
+				return ErrPublicationUnknown
+			}
 		}
 	}
 	if e != nil {
@@ -407,6 +423,8 @@ func (c *Client) transfer(ctx context.Context, token string, o fileapi.Operation
 		probe = true
 	}
 }
+
+var ErrPublicationUnknown = errors.New("результат публикации неизвестен")
 
 var ErrCancelled = errors.New("cancelled")
 

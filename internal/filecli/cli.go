@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"coursework/internal/fileapi"
 	"coursework/internal/fileclient"
 	"golang.org/x/term"
 )
@@ -206,7 +208,7 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 			}
 			newestOperationsFirst(list)
 			for _, o := range list {
-				c.print("[%s] %s %s %s %d байт\n", o.Type, o.ID, o.Status, o.Name, o.Size)
+				c.print("[%s] %s %s %s %d байт%s\n", o.Type, o.ID, o.Status, o.Name, o.Size, publicationWarning(o.Status))
 			}
 			return nil
 		})
@@ -242,6 +244,9 @@ func (c *console) fileCommand(ctx context.Context, client *fileclient.Client, to
 				return err
 			}
 			c.print("[%s] %s %s %s %d байт\n", o.Type, id, o.Status, o.Name, o.Size)
+			if o.Status == fileapi.PublicationUnknown {
+				return fileclient.ErrPublicationUnknown
+			}
 			return nil
 		})
 	case "list":
@@ -339,7 +344,9 @@ func (c *console) launch(command string, run func() error) {
 	c.tasks = append(active, done)
 	c.jobs.Go(func() {
 		defer close(done)
-		if err := run(); err != nil {
+		if err := run(); errors.Is(err, fileclient.ErrPublicationUnknown) {
+			c.print("%s: предупреждение: %v\n", command, err)
+		} else if err != nil {
 			c.print("%s: %v\n", command, err)
 		} else {
 			c.print("%s: готово.\n", command)
@@ -363,6 +370,9 @@ func (c *console) cancelOperation(ctx context.Context, client *fileclient.Client
 	req, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
 	o, err := client.Operation(req, token, id, true)
+	if errors.Is(err, fileclient.ErrPublicationUnknown) {
+		return err
+	}
 	if err != nil {
 		c.print("%s: результат отмены неизвестен, проверьте status после входа.\n", id)
 		return err

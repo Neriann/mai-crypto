@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coursework/internal/fileapi"
 	"coursework/internal/filecrypt"
 	"coursework/internal/fileserver"
 	"coursework/internal/filestore"
@@ -276,5 +277,44 @@ func TestDownloadDisconnectAfterFirstBatch(t *testing.T) {
 	check(t, e)
 	if !bytes.Equal(data, d.data) {
 		t.Fatal("wrong output after resume")
+	}
+}
+
+func TestPublicationUnknownFromOtherClient(t *testing.T) {
+	owner := setupDownloadWithTimeout(t, time.Nanosecond)
+	id := strings.Repeat("a", 32)
+	ticket := strings.Repeat("b", 32)
+	digest := strings.Repeat("c", 64)
+	check(t, owner.store.RegisterDownload("u", id, "report"))
+	_, err := owner.store.PublishDownload("u", id, "prepare", ticket, digest)
+	check(t, err)
+
+	other := isolated(t)
+	pair, err := owner.store.Issue("u", "")
+	check(t, err)
+	other.saveSession("u", pair)
+	other.http.Transport = owner.serve
+	status, err := other.Operation(t.Context(), pair.Token, id, false)
+	check(t, err)
+	if status.Status != fileapi.PublicationUnknown {
+		t.Fatal(status)
+	}
+	history, err := other.Operations(t.Context(), pair.Token)
+	check(t, err)
+	if len(history) != 1 || history[0].Status != fileapi.PublicationUnknown {
+		t.Fatal(history)
+	}
+	status, err = other.Operation(t.Context(), pair.Token, id, true)
+	if !errors.Is(err, ErrPublicationUnknown) || status.Status != fileapi.PublicationUnknown {
+		t.Fatalf("cancel: %v, %v", status, err)
+	}
+	if err := other.Resume(t.Context(), pair.Token, id); !errors.Is(err, ErrPublicationUnknown) {
+		t.Fatalf("resume: %v", err)
+	}
+
+	status, err = owner.store.PublishDownload("u", id, "complete", ticket, digest)
+	check(t, err)
+	if status.Status != fileapi.Completed {
+		t.Fatal(status)
 	}
 }

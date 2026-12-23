@@ -142,7 +142,11 @@ func operation(ctx context.Context, c *fileclient.Client, t *task, token, id str
 	}
 	o, e := c.Operation(ctx, token, id, cancel)
 	r := outcome{job: t, name: o.Name, err: e, text: fmt.Sprintf("[%s] %s · %s · %d Б", o.Type, id, o.Status, o.Size)}
-	if e != nil {
+	if o.Status == fileapi.PublicationUnknown {
+		r.kind = warning
+		r.text += publicationWarning(o.Status)
+		r.err = nil
+	} else if e != nil {
 		r.kind = warning
 		if cancel {
 			r.text = "результат отмены неизвестен · status " + id
@@ -159,6 +163,13 @@ func operation(ctx context.Context, c *fileclient.Client, t *task, token, id str
 	}
 	return r
 }
+func publicationWarning(status string) string {
+	if status == fileapi.PublicationUnknown {
+		return " · предупреждение: " + fileclient.ErrPublicationUnknown.Error()
+	}
+	return ""
+}
+
 func localDate(ns int64) string {
 	if ns == 0 {
 		return "—"
@@ -244,7 +255,10 @@ func execute(ctx context.Context, c *fileclient.Client, t *task, token string, a
 		fmt.Fprintf(&lines, "локальные ID: %v", ids)
 		newestOperationsFirst(list)
 		for _, o := range list {
-			fmt.Fprintf(&lines, "\n%-10s  %s  %-9s  %s  %s  %d Б", "["+o.Type+"]", localDate(operationTime(o)), o.Status, o.Name, o.ID, o.Size)
+			fmt.Fprintf(&lines, "\n%-10s  %s  %-9s  %s  %s  %d Б%s", "["+o.Type+"]", localDate(operationTime(o)), o.Status, o.Name, o.ID, o.Size, publicationWarning(o.Status))
+			if o.Status == fileapi.PublicationUnknown {
+				r.kind = warning
+			}
 		}
 		r.text = lines.String()
 	}
@@ -269,6 +283,8 @@ func (u *terminal) finish(r outcome) {
 		switch {
 		case r.err == nil:
 			r.kind = success
+		case errors.Is(r.err, fileclient.ErrPublicationUnknown):
+			r.kind = warning
 		case errors.Is(r.err, fileclient.ErrCancelled):
 			r.kind = warning
 			r.text = "cancelled"

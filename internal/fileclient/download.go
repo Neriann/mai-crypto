@@ -126,7 +126,7 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 				return ErrExpired
 			}
 			if o.Status == fileapi.PublicationUnknown {
-				return domain.ErrConflict
+				return ErrPublicationUnknown
 			}
 			if o.Status != fileapi.Pending {
 				c.finish(token, p.ID)

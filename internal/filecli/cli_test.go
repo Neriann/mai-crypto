@@ -475,3 +475,54 @@ func TestLogoutWait(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+func TestPublicationUnknownWarnings(t *testing.T) {
+	store, err := filestore.OpenWithPublicationTimeout(t.TempDir(), time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	server := httptest.NewServer(fileserver.New(store))
+	defer server.Close()
+	t.Setenv("MAI_STATE", t.TempDir()+"/state")
+	client, err := fileclient.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Register(t.Context(), "alice", "password12"); err != nil {
+		t.Fatal(err)
+	}
+	id, ticket, digest := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 64)
+	if err := store.Save("alice", "file", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterDownload("alice", id, "file"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PublishDownload("alice", id, "prepare", ticket, digest); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	commands := []string{"login", "alice", "password12", "sync", "status", id, "sync",
+		"operations", "sync", "resume", id, "sync", "cancel", id, "sync", "exit"}
+	if err := Run(t.Context(), client, strings.NewReader(strings.Join(commands, "\n")), &output); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"status", "resume", "cancel"} {
+		if !strings.Contains(output.String(), command+": предупреждение: результат публикации неизвестен") ||
+			strings.Contains(output.String(), command+": готово") {
+			t.Fatalf("%s: %s", command, &output)
+		}
+	}
+	token, err := client.Login(t.Context(), "alice", "password12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"status", "operations", "cancel"} {
+		r := execute(t.Context(), client, &task{command: command}, token, []string{id})
+		if r.kind != warning || r.err != nil || !strings.Contains(r.text, "результат публикации неизвестен") {
+			t.Fatalf("%s: %+v", command, r)
+		}
+	}
+}
