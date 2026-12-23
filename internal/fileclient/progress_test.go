@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -31,7 +33,10 @@ func TestProgressPhases(t *testing.T) {
 		}
 		return response(409, ""), nil
 	})
-	if c.Upload(ctx, "token", "file", "magenta", make([]byte, 16), []byte("hello")) == nil {
+	seedTestAccount(t, c, "token")
+	source := filepath.Join(t.TempDir(), "source")
+	check(t, os.WriteFile(source, []byte("hello"), 0600))
+	if c.UploadAccountFile(ctx, "token", "file", "magenta", source) == nil {
 		t.Fatal("sent bytes treated as success")
 	}
 	for _, stage := range []string{Encrypt, Verify, Decrypt, Receive} {

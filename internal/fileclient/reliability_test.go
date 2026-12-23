@@ -118,7 +118,10 @@ func TestLostReplyAndResume(t *testing.T) {
 			return p.Token
 		}
 		token := connect(c)
-		e = c.Upload(t.Context(), token, "report", "magenta", make([]byte, 16), []byte("hello"))
+		check(t, (KeyStorage{c.state}).save(c.base, "u", make([]byte, fileapi.AccountKeySize)))
+		source := filepath.Join(t.TempDir(), "source")
+		check(t, os.WriteFile(source, []byte("hello"), 0600))
+		e = c.UploadAccountFile(t.Context(), token, "report", "magenta", source)
 		if !lost {
 			if e == nil {
 				t.Fatal("unknown reported as success")
@@ -205,10 +208,10 @@ type broken struct{ io.Reader }
 func (b broken) Read(p []byte) (int, error) { n, _ := b.Reader.Read(p); return n, io.ErrUnexpectedEOF }
 func TestDownloadRestart(t *testing.T) {
 	c := isolated(t)
-	key := make([]byte, 16)
+	key := make([]byte, fileapi.AccountKeySize)
 	plain := []byte("content")
-	sealed, e := filecrypt.Seal("magenta", key, plain)
-	check(t, e)
+	seedTestAccount(t, c, "token")
+	sealed := sealTestAccount(t, "magenta", key, plain)
 	dir := t.TempDir()
 	attempt := 0
 	c.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -239,7 +242,7 @@ func TestDownloadRestart(t *testing.T) {
 		}
 		return response(200, string(sealed)), nil
 	})
-	check(t, c.DownloadFile(t.Context(), "token", "file", "magenta", key, dir+"/file"))
+	check(t, c.DownloadAccountFile(t.Context(), "token", "file", dir+"/file"))
 	got, e := os.ReadFile(dir + "/file")
 	check(t, e)
 	if !bytes.Equal(got, plain) || attempt != 2 {
@@ -292,7 +295,7 @@ func TestRegistrationBeforeEncryption(t *testing.T) {
 	token := connect()
 	var id string
 	ctx := t.Context()
-	key := make([]byte, 16)
+	key := make([]byte, fileapi.AccountKeySize)
 	plain := []byte("original")
 	e = c.prepare(ctx, token, "file", func(w io.Writer) error {
 		ids, e := c.Local(token)
@@ -312,7 +315,7 @@ func TestRegistrationBeforeEncryption(t *testing.T) {
 		// Shut down the store before the second HEAD, during local encryption.
 		offline = true
 		check(t, s.Close())
-		return filecrypt.SealStream("magenta", key, bytes.NewReader(plain), w)
+		return filecrypt.SealAccountStream("magenta", key, bytes.NewReader(plain), w)
 	})
 	if e == nil || !strings.Contains(e.Error(), id) || strings.Join(requests, ",") != "POST,GET,GET,HEAD,HEAD,HEAD" {
 		t.Fatal(e, requests)
@@ -388,4 +391,11 @@ func TestCancelDuringPreparation(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatal(entries)
 	}
+}
+
+func sealTestAccount(t *testing.T, algorithm string, key, plain []byte) []byte {
+	t.Helper()
+	var wire bytes.Buffer
+	check(t, filecrypt.SealAccountStream(algorithm, key, bytes.NewReader(plain), &wire))
+	return wire.Bytes()
 }

@@ -274,7 +274,7 @@ func (c *Client) seal(path string, o *fileapi.Operation, write func(io.Writer) e
 	}
 	return e
 }
-func (c *Client) Resume(ctx context.Context, token, id string, key ...[]byte) (err error) {
+func (c *Client) Resume(ctx context.Context, token, id string) (err error) {
 	if !validation.ValidID(id) {
 		return domain.ErrName
 	}
@@ -304,11 +304,7 @@ func (c *Client) Resume(ctx context.Context, token, id string, key ...[]byte) (e
 		if e = json.Unmarshal(b, &plan); e != nil {
 			return e
 		}
-		var secret []byte
-		if len(key) > 0 {
-			secret = key[0]
-		}
-		return c.runDownload(ctx, token, plan, secret, true)
+		return c.runDownload(ctx, token, plan, true)
 	}
 	if o.Digest == "" {
 		if slices.Contains(c.Active(token), id) {

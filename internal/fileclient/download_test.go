@@ -25,7 +25,7 @@ type downloadCase struct {
 	*Client
 	store       *filestore.Store
 	token, dest string
-	key, data   []byte
+	data        []byte
 	serve       transport
 }
 
@@ -40,10 +40,10 @@ func setupDownloadWithTimeout(t *testing.T, timeout time.Duration) *downloadCase
 	t.Cleanup(func() { s.Close() })
 	check(t, s.SaveAccount("u", make([]byte, 48)))
 	handler := fileserver.New(s)
-	d := &downloadCase{Client: c, store: s, dest: t.TempDir() + "/output", data: bytes.Repeat([]byte{127}, 2*filecrypt.StreamBatch), key: bytes.Repeat([]byte{9}, 16)}
-	sealed, e := filecrypt.Seal("macguffin", d.key, d.data)
-	check(t, e)
-	check(t, s.Save("u", "report", sealed))
+	d := &downloadCase{Client: c, store: s, dest: t.TempDir() + "/output", data: bytes.Repeat([]byte{127}, 2*filecrypt.StreamBatch)}
+	key := bytes.Repeat([]byte{9}, fileapi.AccountKeySize)
+	check(t, (KeyStorage{c.state}).save(c.base, "u", key))
+	check(t, s.Save("u", "report", sealTestAccount(t, "macguffin", key, d.data)))
 	d.serve = func(r *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, r)
@@ -60,7 +60,7 @@ func (d *downloadCase) login(t *testing.T) {
 	d.http.Transport = d.serve
 }
 func (d *downloadCase) run(ctx context.Context) error {
-	return d.DownloadFile(ctx, d.token, "report", "macguffin", d.key, d.dest)
+	return d.DownloadAccountFile(ctx, d.token, "report", d.dest)
 }
 func (d *downloadCase) state(t *testing.T, status string) string {
 	t.Helper()
@@ -120,7 +120,7 @@ func TestDownloadStreamingCancel(t *testing.T) {
 	if _, e = os.Stat(d.dest); !os.IsNotExist(e) {
 		t.Fatal(e)
 	}
-	if e = d.Resume(ctx, d.token, id, d.key); e == nil {
+	if e = d.Resume(ctx, d.token, id); e == nil {
 		t.Fatal("parallel resume")
 	}
 	o, e := d.Operation(ctx, d.token, id, true)
@@ -134,8 +134,10 @@ func TestDownloadStreamingCancel(t *testing.T) {
 
 func TestDownloadResumeAfterLogin(t *testing.T) {
 	d := setupDownload(t)
-	key := d.key
-	d.key = make([]byte, 16)
+	key, err := d.accountKey(d.token)
+	check(t, err)
+	path := (KeyStorage{d.Client.state}).path(d.base, "u")
+	check(t, os.WriteFile(path, make([]byte, fileapi.AccountKeySize), 0600))
 	if e := d.run(t.Context()); !errors.Is(e, filecrypt.ErrEnvelope) {
 		t.Fatal(e)
 	}
@@ -145,10 +147,8 @@ func TestDownloadResumeAfterLogin(t *testing.T) {
 	d.Client, e = New(d.base)
 	check(t, e)
 	d.login(t)
-	if d.DownloadAlgorithm(d.token, id) != "macguffin" {
-		t.Fatal("no local plan")
-	}
-	check(t, d.Resume(t.Context(), d.token, id, key))
+	check(t, os.WriteFile(path, key, 0600))
+	check(t, d.Resume(t.Context(), d.token, id))
 	d.state(t, "completed")
 	data, e := os.ReadFile(d.dest)
 	check(t, e)
@@ -270,7 +270,7 @@ func TestDownloadDisconnectAfterFirstBatch(t *testing.T) {
 	if len(list) != 1 || list[0].ID != id || list[0].Type != "download" || list[0].Status != "pending" {
 		t.Fatal(list)
 	}
-	check(t, d.Resume(t.Context(), d.token, id, d.key))
+	check(t, d.Resume(t.Context(), d.token, id))
 	if d.state(t, "completed") != id || attempts != 4 {
 		t.Fatal(attempts)
 	}
@@ -327,7 +327,7 @@ func TestCancelAccountDownloadBeforeRegistration(t *testing.T) {
 	check(t, os.MkdirAll(dir, 0700))
 	plan := downloadPlan{
 		Operation:   fileapi.Operation{ID: id, Name: "report", Type: fileapi.Download, Status: fileapi.Pending},
-		Destination: d.dest, Account: true,
+		Destination: d.dest,
 	}
 	check(t, saveRecord(filepath.Join(dir, id), plan))
 	got, err := d.Operation(t.Context(), d.token, id, true)

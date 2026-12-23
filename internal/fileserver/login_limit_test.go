@@ -160,10 +160,11 @@ func TestLoginIPLimitIgnoresForwardedHeadersAndPreservesSessions(t *testing.T) {
 	}
 	const operationID = "0123456789abcdef0123456789abcdef"
 	const file = fileapi.Files + "/demo"
-	envelope, err := filecrypt.Seal("magenta", make([]byte, fileapi.AccountKeySize), []byte("still authorized"))
-	if err != nil {
+	var wire bytes.Buffer
+	if err := filecrypt.SealAccountStream("magenta", make([]byte, fileapi.AccountKeySize), strings.NewReader("still authorized"), &wire); err != nil {
 		t.Fatal(err)
 	}
+	envelope := wire.Bytes()
 	intent := []byte(`{"operation_id":"` + operationID + `","name":"demo","type":"upload"}`)
 	r := request(http.MethodPost, fileapi.Operations, pair.Token, intent)
 	requireStatus(t, serveRequest(handler, r), http.StatusNoContent)

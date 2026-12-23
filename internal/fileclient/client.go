@@ -15,7 +15,6 @@ import (
 
 	"coursework/internal/domain"
 	"coursework/internal/fileapi"
-	"coursework/internal/filecrypt"
 	"coursework/internal/validation"
 )
 
@@ -107,27 +106,6 @@ func (c *Client) List(ctx context.Context, token string) ([]fileapi.File, error)
 	return files, err
 }
 
-func (c *Client) Upload(ctx context.Context, token, name, algorithm string, key, plaintext []byte) error {
-	route, err := fileRoute(name)
-	if err != nil {
-		return err
-	}
-	if err := c.checkUpload(ctx, token, route); err != nil {
-		return err
-	}
-	if len(plaintext) > filecrypt.MaxPlaintext {
-		return filecrypt.ErrTooLarge
-	}
-	return c.prepare(ctx, token, name, func(w io.Writer) error {
-		envelope, err := filecrypt.Seal(algorithm, key, plaintext)
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(envelope)
-		return err
-	})
-}
-
 // Checks are advisory; the server's atomic publication resolves concurrent uploads.
 func (c *Client) checkUpload(ctx context.Context, token, route string) error {
 	_, err := c.request(ctx, http.MethodHead, route, token, "", nil, http.StatusOK)
@@ -139,18 +117,6 @@ func (c *Client) checkUpload(ctx context.Context, token, route string) error {
 		return nil
 	}
 	return err
-}
-
-func (c *Client) Download(ctx context.Context, token, name, algorithm string, key []byte) ([]byte, error) {
-	route, err := fileRoute(name)
-	if err != nil {
-		return nil, err
-	}
-	data, err := c.request(ctx, http.MethodGet, route, token, "", nil, http.StatusOK)
-	if err != nil {
-		return nil, err
-	}
-	return filecrypt.Open(algorithm, key, data)
 }
 
 func (c *Client) Delete(ctx context.Context, token, name string) error {
@@ -177,7 +143,7 @@ func (c *Client) request(ctx context.Context, method, route, token, contentType 
 			return err
 		}
 		defer resp.Body.Close()
-		result, err = readBounded(resp.Body, filecrypt.MaxEnvelope)
+		result, err = readBounded(resp.Body, maxResponseBytes)
 		return err
 	}
 	if method == "GET" || method == "HEAD" || method == "POST" && strings.HasSuffix(strings.SplitN(route, "?", 2)[0], "/cancel") {
@@ -188,13 +154,18 @@ func (c *Client) request(ctx context.Context, method, route, token, contentType 
 	return result, err
 }
 
+// Keep the existing size bound for buffered API responses.
+const maxResponseBytes = (8 << 20) + 69
+
+var errResponseTooLarge = errors.New("response exceeds size limit")
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, filecrypt.ErrTooLarge
+		return nil, errResponseTooLarge
 	}
 	return data, nil
 }

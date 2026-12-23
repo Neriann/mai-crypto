@@ -53,7 +53,7 @@ func TestExpiredClientRecords(t *testing.T) {
 					check(t, os.WriteFile(path+".bin", []byte("encrypted"), 0600))
 				} else {
 					check(t, s.RegisterDownload("u", id, op.Name))
-					check(t, saveRecord(path, downloadPlan{Operation: op, Destination: dest, Algorithm: "magenta"}))
+					check(t, saveRecord(path, downloadPlan{Operation: op, Destination: dest}))
 				}
 				_, e := db.Exec("UPDATE operations SET updated_at=1 WHERE id=$1", id)
 				check(t, e)

@@ -19,12 +19,10 @@ import (
 	"coursework/internal/validation"
 )
 
-// Local only. The destination and algorithm never go to the server.
+// Local only. The destination never goes to the server.
 type downloadPlan struct {
 	fileapi.Operation
 	Destination string
-	Algorithm   string
-	Account     bool
 }
 type receipt struct {
 	fileapi.Publication
@@ -33,18 +31,10 @@ type receipt struct {
 	Published     bool
 }
 
-func (c *Client) DownloadFile(ctx context.Context, token, name, algorithm string, key []byte, destination string) error {
-	return c.downloadFile(ctx, token, name, algorithm, key, destination, false)
-}
-
 func (c *Client) DownloadAccountFile(ctx context.Context, token, name, destination string) error {
 	if err := c.AccountKeyStatus(token); err != nil {
 		return err
 	}
-	return c.downloadFile(ctx, token, name, "", nil, destination, true)
-}
-
-func (c *Client) downloadFile(ctx context.Context, token, name, algorithm string, key []byte, destination string, account bool) error {
 	if _, e := fileRoute(name); e != nil {
 		return e
 	}
@@ -62,17 +52,11 @@ func (c *Client) downloadFile(ctx context.Context, token, name, algorithm string
 	if e = syncDirectory(c.state); e != nil {
 		return e
 	}
-	plan := downloadPlan{Operation: fileapi.Operation{ID: newID(), Name: name, Type: fileapi.Download, Status: fileapi.Pending}, Destination: dest, Algorithm: algorithm, Account: account}
+	plan := downloadPlan{Operation: fileapi.Operation{ID: newID(), Name: name, Type: fileapi.Download, Status: fileapi.Pending}, Destination: dest}
 	if e = saveRecord(filepath.Join(dir, plan.ID), plan); e != nil {
 		return e
 	}
-	return c.runDownload(ctx, token, plan, key, false)
-}
-
-// DownloadAlgorithm returns the algorithm recorded for a manual-key download.
-func (c *Client) DownloadAlgorithm(token, id string) string {
-	p, _ := c.localDownloadPlan(token, id)
-	return p.Algorithm
+	return c.runDownload(ctx, token, plan, false)
 }
 
 func (c *Client) localDownloadPlan(token, id string) (downloadPlan, bool) {
@@ -107,7 +91,7 @@ func (c *Client) stopDownload(token, id string) {
 	}
 }
 
-func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, key []byte, resume bool) (err error) {
+func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, resume bool) (err error) {
 	path := filepath.Join(c.folder(token), p.ID)
 	lock, e := lockPlan(path)
 	if e != nil {
@@ -153,9 +137,6 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 				return nil
 			}
 		}
-		if len(key) == 0 && !p.Account {
-			return filecrypt.ErrManualKey
-		}
 	}
 	if e = checkDestination(p.Destination); e != nil {
 		return e
@@ -184,7 +165,7 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 		}
 		defer release()
 		temp := filepath.Join(dir, "plain-"+p.ID)
-		r, n, e := c.receive(ctx, token, p, key, route, temp)
+		r, n, e := c.receive(ctx, token, p, route, temp)
 		if e != nil {
 			return e
 		}
@@ -200,7 +181,7 @@ func (c *Client) runDownload(ctx context.Context, token string, p downloadPlan, 
 	return publishErr
 }
 
-func (c *Client) receive(ctx context.Context, token string, p downloadPlan, key []byte, route, temp string) (receipt, int64, error) {
+func (c *Client) receive(ctx context.Context, token string, p downloadPlan, route, temp string) (receipt, int64, error) {
 	var r receipt
 	resp, e := c.send(ctx, http.MethodGet, route, token, "", nil, http.StatusOK, &p.Operation)
 	if e != nil {
@@ -219,17 +200,12 @@ func (c *Client) receive(ctx context.Context, token string, p downloadPlan, key 
 	phase := startPhase(ctx, Receive, resp.ContentLength)
 	src := &countedReader{io.TeeReader(resp.Body, wire), phase}
 	reader, writer := contextReader{ctx, src}, contextWriter{ctx, io.MultiWriter(out, plain)}
-	if p.Account {
-		key, e = c.accountKey(token)
-		if e != nil {
-			return r, 0, e
-		}
-		defer clear(key)
-		e = filecrypt.ReceiveAccount(key, reader, writer)
-	} else {
-		e = filecrypt.Receive(p.Algorithm, key, reader, writer)
-	}
+	key, e := c.accountKey(token)
 	if e != nil {
+		return r, 0, e
+	}
+	defer clear(key)
+	if e = filecrypt.ReceiveAccount(key, reader, writer); e != nil {
 		return r, 0, e
 	}
 	if e = out.Sync(); e != nil {

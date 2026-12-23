@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +15,6 @@ import (
 
 	"coursework/internal/fileapi"
 	"coursework/internal/fileclient"
-	"coursework/internal/filecrypt"
 	"coursework/internal/filestore"
 	"coursework/internal/server/service"
 	"coursework/internal/teststore"
@@ -71,8 +70,26 @@ func register(t *testing.T, client *fileclient.Client, user string) string {
 	return login(t, client, user)
 }
 
+func uploadBytes(t *testing.T, client *fileclient.Client, token, name, algorithm string, data []byte) error {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(source, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return client.UploadAccountFile(t.Context(), token, name, algorithm, source)
+}
+
+func downloadBytes(t *testing.T, client *fileclient.Client, token, name string) ([]byte, error) {
+	t.Helper()
+	destination := filepath.Join(t.TempDir(), "download")
+	if err := client.DownloadAccountFile(t.Context(), token, name, destination); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(destination)
+}
+
 func TestAccountAndFileLifecycle(t *testing.T) {
-	client, _, store, dir := setup(t)
+	client, server, store, dir := setup(t)
 	ctx := t.Context()
 	alice := register(t, client, "alice")
 	bob := register(t, client, "bob")
@@ -107,19 +124,27 @@ func TestAccountAndFileLifecycle(t *testing.T) {
 		t.Fatalf("new account list: %v, %v", files, err)
 	}
 
+	for _, token := range []string{alice, bob} {
+		if err := client.InitAccountKey(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+	}
 	name := "Отчёт 16.bin"
-	key := make([]byte, 16)
 	message := []byte("test\x00data\xff")
 	for _, algorithm := range []string{"macguffin", "magenta"} {
 		t.Run(algorithm, func(t *testing.T) {
-			status(t, client.Upload(ctx, "", name, algorithm, key, message), http.StatusUnauthorized)
-			_, err := client.Download(ctx, "", name, algorithm, key)
-			status(t, err, http.StatusUnauthorized)
-			status(t, client.Delete(ctx, "", name), http.StatusUnauthorized)
-			if err := client.Upload(ctx, alice, name, algorithm, key, message); err != nil {
+			for _, method := range []string{http.MethodHead, http.MethodGet, http.MethodDelete} {
+				req := httptest.NewRequest(method, "/v1/files/file", nil)
+				resp := httptest.NewRecorder()
+				server.Config.Handler.ServeHTTP(resp, req)
+				if resp.Code != http.StatusUnauthorized {
+					t.Fatalf("%s without token: HTTP %d", method, resp.Code)
+				}
+			}
+			if err := uploadBytes(t, client, alice, name, algorithm, message); err != nil {
 				t.Fatal(err)
 			}
-			status(t, client.Upload(ctx, alice, name, algorithm, key, []byte("replacement")), http.StatusConflict)
+			status(t, uploadBytes(t, client, alice, name, algorithm, []byte("replacement")), http.StatusConflict)
 			raw, err := os.ReadFile(filepath.Join(dir, "files", "alice", name))
 			if err != nil || bytes.Contains(raw, message) {
 				t.Fatalf("server file: %q, %v", raw, err)
@@ -132,26 +157,22 @@ func TestAccountAndFileLifecycle(t *testing.T) {
 			if err != nil || len(files) != 0 {
 				t.Fatalf("bob listing: %v %v", files, err)
 			}
-			_, err = client.Download(ctx, bob, name, algorithm, key)
+			_, err = downloadBytes(t, client, bob, name)
 			status(t, err, http.StatusNotFound)
 			status(t, client.Delete(ctx, bob, name), http.StatusNotFound)
-			_, err = client.Download(ctx, alice, name, algorithm, bytes.Repeat([]byte{8}, 16))
-			if !errors.Is(err, filecrypt.ErrEnvelope) {
-				t.Errorf("wrong key: %v", err)
-			}
-			got, err := client.Download(ctx, alice, name, algorithm, key)
+			got, err := downloadBytes(t, client, alice, name)
 			if err != nil || !bytes.Equal(got, message) {
 				t.Fatalf("download: %x, %v", got, err)
 			}
 			if err := client.Delete(ctx, alice, name); err != nil {
 				t.Fatal(err)
 			}
-			_, err = client.Download(ctx, alice, name, algorithm, key)
+			_, err = downloadBytes(t, client, alice, name)
 			status(t, err, http.StatusNotFound)
 			status(t, client.Delete(ctx, alice, name), http.StatusNotFound)
 		})
 	}
-	if err := client.Upload(ctx, alice, "../bob", "magenta", key, nil); !errors.Is(err, filestore.ErrName) {
+	if err := uploadBytes(t, client, alice, "../bob", "magenta", nil); !errors.Is(err, filestore.ErrName) {
 		t.Errorf("client path check: %v", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -162,11 +183,16 @@ func TestAccountAndFileLifecycle(t *testing.T) {
 }
 
 func TestPersistenceAndHTTPValidation(t *testing.T) {
-	client, server, store, _ := setup(t)
+	client, server, store, dir := setup(t)
 	token := register(t, client, "alice")
-	key := make([]byte, 16)
-	if err := client.Upload(t.Context(), token, "empty", "magenta", key, nil); err != nil {
+	if err := client.InitAccountKey(t.Context(), token); err != nil {
 		t.Fatal(err)
+	}
+	if err := uploadBytes(t, client, token, "empty", "magenta", nil); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := downloadBytes(t, client, token, "empty"); err != nil || len(data) != 0 {
+		t.Fatalf("empty file: %x, %v", data, err)
 	}
 	restarted := httptest.NewServer(New(store))
 	defer restarted.Close()
@@ -175,9 +201,23 @@ func TestPersistenceAndHTTPValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := secondClient.Download(t.Context(), login(t, secondClient, "alice"), "empty", "magenta", key)
-	if err != nil || len(data) != 0 {
-		t.Fatalf("empty file after restart: %x, %v", data, err)
+	expected, err := os.ReadFile(filepath.Join(dir, "files", "alice", "empty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, restarted.URL+fileapi.Files+"/empty", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+login(t, secondClient, "alice"))
+	resp, err := restarted.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(data, expected) {
+		t.Fatalf("stored container after restart: HTTP %d, %v", resp.StatusCode, err)
 	}
 
 	for _, tt := range []struct {
@@ -217,9 +257,11 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 	ctx := t.Context()
 	token := register(t, client, "alice")
 	other := login(t, client, "alice")
-	key := make([]byte, 16)
+	if err := client.InitAccountKey(ctx, token); err != nil {
+		t.Fatal(err)
+	}
 	message := []byte("saved before logout")
-	if err := client.Upload(ctx, token, "saved", "magenta", key, message); err != nil {
+	if err := uploadBytes(t, client, token, "saved", "magenta", message); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Logout(ctx, token); err != nil {
@@ -232,7 +274,7 @@ func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
 		status(t, client.Logout(ctx, invalid), http.StatusUnauthorized)
 	}
 	for _, valid := range []string{other, login(t, client, "alice")} {
-		got, err := client.Download(ctx, valid, "saved", "magenta", key)
+		got, err := downloadBytes(t, client, valid, "saved")
 		if err != nil || !bytes.Equal(got, message) {
 			t.Fatalf("saved file after logout: %q, %v", got, err)
 		}

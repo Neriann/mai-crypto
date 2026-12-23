@@ -106,8 +106,6 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 	for _, alg := range []string{"macguffin", "magenta"} {
 		check(t, a.UploadAccountFile(ctx, ta, alg, alg, source))
 	}
-	legacyKey := bytes.Repeat([]byte{9}, 16)
-	check(t, a.UploadFile(ctx, ta, "legacy", "magenta", legacyKey, source))
 	request, err := b.StartKeySync(ctx, tb)
 	check(t, err)
 	id := request.ID
@@ -181,13 +179,9 @@ func TestAccountKeySyncAndFileTransfer(t *testing.T) {
 	if !bytes.Equal(loaded, key) {
 		t.Fatal("client restart changed key")
 	}
-	for _, name := range []string{"macguffin", "magenta", "legacy"} {
+	for _, name := range []string{"macguffin", "magenta"} {
 		destination := filepath.Join(work, name)
-		if name == "legacy" {
-			check(t, b.DownloadFile(ctx, tb, name, "magenta", legacyKey, destination))
-		} else {
-			check(t, b.DownloadAccountFile(ctx, tb, name, destination))
-		}
+		check(t, b.DownloadAccountFile(ctx, tb, name, destination))
 		got, err := os.ReadFile(destination)
 		check(t, err)
 		if !bytes.Equal(got, plaintext) {

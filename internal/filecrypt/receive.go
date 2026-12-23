@@ -6,46 +6,35 @@ import (
 	"io"
 )
 
-// Receive decrypts MAI1 from a non-seekable stream. The caller must isolate
-// dst until success and discard it on ANY failure. No padding is examined
-// until the entire ciphertext has authenticated.
-func Receive(name string, key []byte, src io.Reader, dst io.Writer) error {
-	return receive(magic, name, key, src, dst)
-}
-
-func receive(version, name string, key []byte, src io.Reader, dst io.Writer) error {
-	var prefix [len(magic) + 1]byte
+// ReceiveAccount decrypts MAI1 from a non-seekable stream. The caller must
+// isolate dst until success and discard it on any failure. No padding is
+// examined until the entire ciphertext has authenticated.
+func ReceiveAccount(accountKey []byte, src io.Reader, dst io.Writer) error {
+	var prefix [len(accountMagic) + 1]byte
 	if _, err := io.ReadFull(src, prefix[:]); err != nil {
 		return err
 	}
-	if string(prefix[:len(magic)]) != version {
-		if version == accountMagic && string(prefix[:len(magic)]) == magic {
-			return ErrManualKey
-		}
+	if string(prefix[:len(accountMagic)]) != accountMagic {
 		return ErrEnvelope
 	}
-	if version == accountMagic {
-		switch prefix[len(magic)] {
-		case 1:
-			name = "macguffin"
-		case 2:
-			name = "magenta"
-		default:
-			return ErrEnvelope
-		}
-		var err error
-		key, err = accountFileKey(name, key)
-		if err != nil {
-			return err
-		}
-		defer clear(key)
+	var name string
+	switch prefix[len(accountMagic)] {
+	case 1:
+		name = "macguffin"
+	case 2:
+		name = "magenta"
+	default:
+		return ErrEnvelope
 	}
-	block, id, err := algorithm(name, key)
+	key, err := accountFileKey(name, accountKey)
 	if err != nil {
 		return err
 	}
-	if prefix[len(magic)] != id {
-		return ErrEnvelope
+	defer clear(key)
+
+	block, id, err := algorithm(name, key)
+	if err != nil {
+		return err
 	}
 	size := block.BlockSize()
 	header := make([]byte, len(prefix)+size)
@@ -55,7 +44,7 @@ func receive(version, name string, key []byte, src io.Reader, dst io.Writer) err
 	}
 	mac := streamMAC(id, key)
 	mac.Write(header)
-	prev := header[len(magic)+1:]
+	prev := header[len(prefix):]
 	decrypt := func(data []byte) error {
 		for off := 0; off < len(data); off += size {
 			b := data[off : off+size]

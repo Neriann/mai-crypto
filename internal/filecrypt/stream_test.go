@@ -1,36 +1,20 @@
 package filecrypt
 
 import (
-	"bytes"
+	"encoding/hex"
+	"errors"
 	"testing"
+
+	"coursework/internal/fileapi"
 )
 
-func TestStreamingCompatibility(t *testing.T) {
-	for _, name := range []string{"macguffin", "magenta"} {
-		key := make([]byte, 16)
-		for _, n := range []int{0, 1, 7, 8, 15, 16, StreamBatch - 1, StreamBatch, StreamBatch + 1, 2*StreamBatch + 13} {
-			plain := bytes.Repeat([]byte{0x73}, n)
-			var encrypted, result bytes.Buffer
-			if err := SealStream(name, key, bytes.NewReader(plain), &encrypted); err != nil {
-				t.Fatal(err)
-			}
-			old, err := Open(name, key, encrypted.Bytes())
-			if err != nil || !bytes.Equal(old, plain) {
-				t.Fatalf("stream to old: %d %v", n, err)
-			}
-			legacy, err := Seal(name, key, plain)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := OpenStream(name, key, bytes.NewReader(legacy), &result); err != nil || !bytes.Equal(result.Bytes(), plain) {
-				t.Fatalf("old to stream: %d %v", n, err)
-			}
-			corrupted := bytes.Clone(encrypted.Bytes())
-			corrupted[len(corrupted)-1] ^= 1
-			result.Reset()
-			if err := OpenStream(name, key, bytes.NewReader(corrupted), &result); err == nil || result.Len() != 0 {
-				t.Fatal("invalid MAC yielded plaintext")
-			}
-		}
+func TestRejectManualKeyContainer(t *testing.T) {
+	// The old manual-key format used the MAI1 marker and a raw cipher key.
+	wire, err := hex.DecodeString("4d414931011c94f6400ae05a2319122586f639dfeefc7cbb309a0e80acf223828e7fb93f20c3df960e43990780c942b9fb96ff3d6fb085847d99732590")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAccount(make([]byte, fileapi.AccountKeySize), wire); !errors.Is(err, ErrEnvelope) {
+		t.Fatalf("manual-key container: %v", err)
 	}
 }

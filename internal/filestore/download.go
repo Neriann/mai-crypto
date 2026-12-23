@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-// The MAI1 tag commits to the random IV and all ciphertext. Pin that tag
+// The container tag commits to the random IV and all ciphertext. Pin that tag
 // and the size so a retry never silently follows a replacement by name.
 func sourceVersion(f *os.File) (string, int64, error) {
 	info, e := f.Stat()

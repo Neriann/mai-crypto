@@ -10,7 +10,9 @@ import (
 func TestLargeFileLifecycle(t *testing.T) {
 	client, _, _, dir := setup(t)
 	token := register(t, client, "streamuser")
-	key := make([]byte, 16)
+	if err := client.InitAccountKey(t.Context(), token); err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(t.TempDir(), "source")
 	dest := source + ".out"
 	// One byte beyond the former 8 MiB limit.
@@ -18,10 +20,10 @@ func TestLargeFileLifecycle(t *testing.T) {
 	if err := os.WriteFile(source, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.UploadFile(t.Context(), token, "big.bin", "macguffin", key, source); err != nil {
+	if err := client.UploadAccountFile(t.Context(), token, "big.bin", "macguffin", source); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.DownloadFile(t.Context(), token, "big.bin", "macguffin", key, dest); err != nil {
+	if err := client.DownloadAccountFile(t.Context(), token, "big.bin", dest); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(dest)
@@ -50,7 +52,7 @@ func TestLargeFileLifecycle(t *testing.T) {
 	if err = f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.DownloadFile(t.Context(), token, "big.bin", "macguffin", key, dest+".bad"); err == nil {
+	if err := client.DownloadAccountFile(t.Context(), token, "big.bin", dest+".bad"); err == nil {
 		t.Fatal("tampered file accepted")
 	}
 	if _, err := os.Stat(dest + ".bad"); !os.IsNotExist(err) {

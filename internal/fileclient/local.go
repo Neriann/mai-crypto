@@ -21,21 +21,13 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-func (c *Client) UploadFile(ctx context.Context, token, name, algorithm string, key []byte, source string) error {
-	return c.uploadFile(ctx, token, name, algorithm, key, source, filecrypt.SealStream)
-}
-
 func (c *Client) UploadAccountFile(ctx context.Context, token, name, algorithm, source string) error {
 	key, err := c.accountKey(token)
 	if err != nil {
 		return err
 	}
 	defer clear(key)
-	return c.uploadFile(ctx, token, name, algorithm, key, source, filecrypt.SealAccountStream)
-}
 
-func (c *Client) uploadFile(ctx context.Context, token, name, algorithm string, key []byte, source string,
-	seal func(string, []byte, io.Reader, io.Writer) error) error {
 	route, err := fileRoute(name)
 	if err != nil {
 		return err
@@ -56,7 +48,7 @@ func (c *Client) uploadFile(ctx context.Context, token, name, algorithm string, 
 		return err
 	}
 	return c.prepare(ctx, token, name, func(w io.Writer) error {
-		return seal(algorithm, key, &countedReader{contextReader{ctx, in}, startPhase(ctx, Encrypt, info.Size())}, w)
+		return filecrypt.SealAccountStream(algorithm, key, &countedReader{contextReader{ctx, in}, startPhase(ctx, Encrypt, info.Size())}, w)
 	})
 }
 

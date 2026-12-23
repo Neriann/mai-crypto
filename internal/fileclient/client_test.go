@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"coursework/internal/filecrypt"
+	"coursework/internal/fileapi"
 	"coursework/internal/filestore"
 )
 
@@ -52,9 +52,9 @@ func TestClientServerErrors(t *testing.T) {
 			}
 			return err
 		}},
-		{"oversized reply", http.StatusOK, strings.Repeat("x", filecrypt.MaxEnvelope+1), func() error {
-			_, err := client.Download(t.Context(), "token", "filename", "magenta", make([]byte, 16))
-			if !errors.Is(err, filecrypt.ErrTooLarge) {
+		{"oversized reply", http.StatusOK, strings.Repeat("x", maxResponseBytes+1), func() error {
+			_, err := client.List(t.Context(), "token")
+			if !errors.Is(err, errResponseTooLarge) {
 				t.Errorf("unexpected limit error: %v", err)
 			}
 			return err
@@ -83,14 +83,15 @@ func TestLocalInputErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	seedTestAccount(t, client, "token")
 	dir := t.TempDir()
-	if err := client.UploadFile(ctx, "token", "file", "magenta", nil, dir+"/missing"); !errors.Is(err, os.ErrNotExist) {
+	if err := client.UploadAccountFile(ctx, "token", "file", "magenta", dir+"/missing"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing source: %v", err)
 	}
-	if err := client.UploadFile(ctx, "token", "file", "magenta", nil, dir); err == nil {
+	if err := client.UploadAccountFile(ctx, "token", "file", "magenta", dir); err == nil {
 		t.Error("directory accepted")
 	}
-	if _, err := client.Download(ctx, "token", "a/b", "magenta", nil); !errors.Is(err, filestore.ErrName) {
+	if err := client.DownloadAccountFile(ctx, "token", "a/b", dir+"/output"); !errors.Is(err, filestore.ErrName) {
 		t.Errorf("unsafe download: %v", err)
 	}
 	if err := client.Delete(ctx, "token", "a/b"); !errors.Is(err, filestore.ErrName) {
@@ -133,27 +134,18 @@ func TestUploadChecksBeforeAndAfterEncryption(t *testing.T) {
 			if existingInitially {
 				algorithm = "invalid"
 			} // Conflict must precede cipher construction.
-			for _, upload := range []func() error{
-				func() error {
-					return client.UploadFile(t.Context(), "token", "file", algorithm, make([]byte, 16), source)
-				},
-				func() error {
-					return client.Upload(t.Context(), "token", "file", algorithm, make([]byte, 16), []byte("content"))
-				},
-			} {
-				checks = 0
-				err := upload()
-				var response *ResponseError
-				if !errors.As(err, &response) || response.Status != http.StatusConflict {
-					t.Fatalf("want conflict, got %v", err)
-				}
-				want := 2
-				if existingInitially {
-					want = 1
-				}
-				if checks != want {
-					t.Fatalf("checks = %d, want %d", checks, want)
-				}
+			seedTestAccount(t, client, "token")
+			err = client.UploadAccountFile(t.Context(), "token", "file", algorithm, source)
+			var response *ResponseError
+			if !errors.As(err, &response) || response.Status != http.StatusConflict {
+				t.Fatalf("want conflict, got %v", err)
+			}
+			want := 2
+			if existingInitially {
+				want = 1
+			}
+			if checks != want {
+				t.Fatalf("checks = %d, want %d", checks, want)
 			}
 		})
 	}
@@ -188,7 +180,8 @@ func TestDownloadChecksDestinationBeforeTransferAndDecryption(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("invalid ciphertext")), Request: r}, nil
 			})
 			// The destination conflict must be detected before attempting decryption.
-			err = client.DownloadFile(t.Context(), "token", "file", "invalid", nil, destination)
+			seedTestAccount(t, client, "token")
+			err = client.DownloadAccountFile(t.Context(), "token", "file", destination)
 			if !errors.Is(err, os.ErrExist) {
 				t.Fatalf("want file exists, got %v", err)
 			}
@@ -202,4 +195,10 @@ func TestDownloadChecksDestinationBeforeTransferAndDecryption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func seedTestAccount(t *testing.T, c *Client, token string) {
+	t.Helper()
+	c.saveSession("u", fileapi.Session{Token: token})
+	check(t, (KeyStorage{c.state}).save(c.base, "u", make([]byte, fileapi.AccountKeySize)))
 }
