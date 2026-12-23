@@ -13,12 +13,18 @@ addr="127.0.0.1:${PORT:-18083}"
 url="http://$addr"
 server=''
 client=''
+source scripts/demo-db.sh
 cleanup() {
   if [[ -n "$client" ]]; then kill "$client" 2>/dev/null || true; fi
-  if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi
+  if [[ -n "$server" ]]; then
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+  fi
+  demo_stop_database
   echo "Каталог проверки: $work"
 }
 trap cleanup EXIT
+demo_start_database
 go build -o "$work/server" ./cmd/server
 go build -o "$work/client" ./cmd/client
 start_server() {
@@ -26,7 +32,7 @@ start_server() {
   server=$!
   for _ in {1..100}; do
     if ! kill -0 "$server" 2>/dev/null; then cat "$work/server.log"; return 1; fi
-    if [[ -f "$work/data/state.db" ]] && curl --noproxy '*' --max-time 1 -s -o /dev/null "$url/v1/files"; then
+    if [[ $(curl --noproxy '*' --max-time 1 -s -o /dev/null -w '%{http_code}' "$url/v1/files") == 401 ]]; then
       kill -0 "$server" && return 0
     fi
     sleep 0.05

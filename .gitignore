@@ -2,3 +2,6 @@
 /client
 /server
 /data-new/
+/.env
+/.env.*
+!/.env.example

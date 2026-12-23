@@ -3,16 +3,32 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 server=''
-trap 'if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi; echo "Demo artifacts: $work"' EXIT
+source scripts/demo-db.sh
+cleanup() {
+  if [[ -n "$server" ]]; then
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+  fi
+  demo_stop_database
+  echo "Demo artifacts: $work"
+}
+trap cleanup EXIT
+demo_start_database
 port=${PORT:-18082}
 go build -o "$work/server" ./cmd/server
 go build -o "$work/client" ./cmd/client
 "$work/server" -addr "127.0.0.1:$port" -data "$work/data" >"$work/server.log" 2>&1 &
 server=$!
-for i in {1..50}; do
-  if curl -s -o /dev/null "http://127.0.0.1:$port/v1/files"; then break; fi
+ready=false
+for _ in {1..100}; do
+  if ! kill -0 "$server" 2>/dev/null; then cat "$work/server.log"; exit 1; fi
+  if [[ $(curl --noproxy '*' --max-time 1 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/files") == 401 ]]; then
+    ready=true
+    break
+  fi
   sleep 0.1
 done
+if [[ "$ready" != true ]]; then cat "$work/server.log"; exit 1; fi
 printf 'MAI coursework\n' > "$work/small.txt"
 # Exercise a file larger than 8 MiB.
 dd if=/dev/zero of="$work/large.bin" bs=1M count=9 status=none
