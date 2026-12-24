@@ -81,7 +81,7 @@ func (s *Server) list(w http.ResponseWriter, _ *http.Request, login string) {
 		storeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, files)
+	writeJSON(w, 200, files)
 }
 
 func (s *Server) save(w http.ResponseWriter, r *http.Request, login string) {
@@ -158,11 +158,7 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.Canceled):
 		fail(w, http.StatusRequestTimeout, "request canceled")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, domain.ErrDatabaseUnavailable), errors.Is(err, domain.ErrTransactionRetry):
-		slog.Warn("storage temporarily unavailable", append([]any{"request_id", w.Header().Get("X-Request-ID")}, filestore.LogErrorAttrs(err)...)...)
 		fail(w, http.StatusServiceUnavailable, "storage temporarily unavailable")
-	case errors.Is(err, domain.ErrUnauthorized):
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		fail(w, http.StatusUnauthorized, "authorization required")
 	case errors.Is(err, filestore.ErrName), errors.Is(err, filestore.ErrEmpty):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, filestore.ErrExpired):
